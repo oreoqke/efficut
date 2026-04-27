@@ -102,7 +102,10 @@ def main() -> None:
     adhere_to_order = st.checkbox(
         "Adhere to order",
         value=True,
-        help="Do not produce more mass for a cut width after that width's demand is met.",
+        help=(
+            "Prioritize meeting each cut width's demand, while limiting excess to the "
+            "overage from the final cut needed to meet that demand."
+        ),
     )
     require_optimal_solution = st.checkbox(
         "Find proven optimal solution",
@@ -573,6 +576,13 @@ def _render_plan(
         f"{improvement_text}"
     )
 
+    st.write("Production summary")
+    st.dataframe(
+        _build_production_summary(plan),
+        use_container_width=True,
+        hide_index=True,
+    )
+
     for index, roll in enumerate(plan.rolls, start=1):
         pattern_source_mass = roll.source_mass_tons * roll.quantity
         pattern_waste_mass = roll.waste_mass_tons * roll.quantity
@@ -613,6 +623,39 @@ def _render_plan(
                 use_container_width=True,
                 hide_index=True,
             )
+
+
+def _build_production_summary(plan: CuttingPlan) -> pd.DataFrame:
+    produced_by_width: dict[float, float] = {}
+    for roll in plan.rolls:
+        for cut in roll.cuts:
+            produced_by_width[cut.width] = (
+                produced_by_width.get(cut.width, 0.0) + cut.mass_tons * roll.quantity
+            )
+
+    unmet_by_width = {item.width: item.mass_tons for item in plan.unmet_demand}
+    rows = []
+    for demand_item in plan.demand:
+        produced_mass = produced_by_width.get(demand_item.width, 0.0)
+        unmet_mass = unmet_by_width.get(demand_item.width, 0.0)
+        over_mass = max(0.0, produced_mass - demand_item.mass_tons)
+        completion_percent = (
+            0.0
+            if demand_item.mass_tons == 0
+            else produced_mass / demand_item.mass_tons * 100
+        )
+        rows.append(
+            {
+                "width": demand_item.width,
+                "required_tons": round(demand_item.mass_tons, 3),
+                "produced_tons": round(produced_mass, 3),
+                "unmet_tons": round(unmet_mass, 3),
+                "over_tons": round(over_mass, 3),
+                "completion_percent": round(completion_percent, 3),
+            }
+        )
+
+    return pd.DataFrame(rows)
 
 
 def _format_scaled_mass(value: float | None) -> str:

@@ -180,6 +180,7 @@ def _solve_with_ortools(
     )
     used_vars = []
     cut_vars = {}
+    cut_used_vars = {}
     source_mass_terms = []
     produced_mass_terms = []
     unused_width_waste_terms = []
@@ -207,6 +208,13 @@ def _solve_with_ortools(
                     f"cuts_r{roll_index}_s{slot_index}_d{demand_index}",
                 )
                 cut_vars[(roll_index, slot_index, demand_index)] = cuts
+                if adhere_to_order:
+                    cut_used = model.NewBoolVar(
+                        f"cut_used_r{roll_index}_s{slot_index}_d{demand_index}"
+                    )
+                    cut_used_vars[(roll_index, slot_index, demand_index)] = cut_used
+                    model.Add(cuts <= max_cuts * cut_used)
+                    model.Add(cuts >= cut_used)
                 slot_width_terms.append(width_values[demand_index] * cuts)
                 produced_mass_terms.append(production_values[roll_index][demand_index] * cuts)
                 model.AddHint(cuts, cut_hint.get((roll_index, slot_index, demand_index), 0))
@@ -232,12 +240,26 @@ def _solve_with_ortools(
             unmet_vars[demand_index] = unmet
             model.Add(produced_mass + unmet >= required_mass)
             if adhere_to_order:
-                model.Add(produced_mass <= required_mass)
+                max_selected_cut_mass = _max_selected_cut_mass(
+                    model,
+                    production_values,
+                    cut_used_vars,
+                    demand_index,
+                )
+                if max_selected_cut_mass is not None:
+                    model.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
             model.AddHint(unmet, required_mass)
         else:
             model.Add(produced_mass >= required_mass)
             if adhere_to_order:
-                model.Add(produced_mass <= required_mass)
+                max_selected_cut_mass = _max_selected_cut_mass(
+                    model,
+                    production_values,
+                    cut_used_vars,
+                    demand_index,
+                )
+                if max_selected_cut_mass is not None:
+                    model.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
 
     total_source_mass = sum(source_mass_terms)
     total_produced_mass = sum(produced_mass_terms)
@@ -442,6 +464,50 @@ def _solver_status_name(status_name: str, allow_unmet_demand: bool) -> str:
         return status_name
 
     return f"{status_name} (no solution with 0 waste)"
+
+
+def _max_selected_cut_mass(
+    model: Any,
+    production_values: list[list[int]],
+    cut_used_vars: dict[tuple[int, int, int], Any],
+    demand_index: int,
+) -> Any | None:
+    selected_masses = []
+    upper_bound = max(
+        (
+            roll_values[demand_index]
+            for roll_values in production_values
+            if roll_values[demand_index] > 0
+        ),
+        default=0,
+    )
+    if upper_bound == 0:
+        return None
+
+    for (roll_index, slot_index, cut_demand_index), cut_used in cut_used_vars.items():
+        if cut_demand_index != demand_index:
+            continue
+
+        production_value = production_values[roll_index][demand_index]
+        selected_mass = model.NewIntVar(
+            0,
+            production_value,
+            f"selected_mass_r{roll_index}_s{slot_index}_d{demand_index}",
+        )
+        model.Add(selected_mass == production_value).OnlyEnforceIf(cut_used)
+        model.Add(selected_mass == 0).OnlyEnforceIf(cut_used.Not())
+        selected_masses.append(selected_mass)
+
+    if not selected_masses:
+        return None
+
+    max_selected_mass = model.NewIntVar(
+        0,
+        upper_bound,
+        f"max_selected_cut_mass_d{demand_index}",
+    )
+    model.AddMaxEquality(max_selected_mass, selected_masses)
+    return max_selected_mass
 
 
 def _solver_float(solver: Any, method_name: str) -> float | None:
