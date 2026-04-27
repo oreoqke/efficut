@@ -79,20 +79,39 @@ def main() -> None:
             "On: total waste is source mass used minus required demand mass."
         ),
     )
+    require_optimal_solution = st.checkbox(
+        "Require proven optimal solution",
+        help=(
+            "Only accept a plan when OR-Tools proves it is optimal within the solver time limit. "
+            "If unchecked, the app can show the best feasible plan found before the time limit."
+        ),
+    )
     demand_rows = _rows_from_dataframe(demand_df)
     available_rows = _rows_from_dataframe(available_df)
 
     if st.button("Compute plan", type="primary"):
         try:
-            plan = compute_plan(demand_rows, available_rows)
+            plan = compute_plan(
+                demand_rows,
+                available_rows,
+                require_optimal=require_optimal_solution,
+            )
         except (RuntimeError, ValueError) as exc:
             st.error(str(exc))
             return
 
         st.session_state.current_plan = plan
-        st.session_state.current_plan_inputs = (demand_rows, available_rows)
+        st.session_state.current_plan_inputs = (
+            demand_rows,
+            available_rows,
+            require_optimal_solution,
+        )
 
-    if st.session_state.get("current_plan_inputs") == (demand_rows, available_rows):
+    if st.session_state.get("current_plan_inputs") == (
+        demand_rows,
+        available_rows,
+        require_optimal_solution,
+    ):
         _render_plan(st.session_state.current_plan, use_over_required_total_waste)
 
 
@@ -371,8 +390,8 @@ def _render_roll_bar(source_width: float, cuts: list[object], waste_width: float
                 background: #b7e4c7;
             }}
             .waste-segment {{
-                background: #e5e7eb;
-                color: #4b5563;
+                background: #dc2626;
+                color: #ffffff;
                 border-right: 0;
             }}
         </style>

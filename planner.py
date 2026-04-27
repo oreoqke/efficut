@@ -8,6 +8,7 @@ from typing import Any
 WIDTH_SCALE = 1000
 MASS_SCALE = 1000
 SOLVER_TIME_LIMIT_SECONDS = 60.0
+SOLVER_NUM_SEARCH_WORKERS = 32
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ def mass_from_roll(roll: AvailableRoll, strip: DemandItem) -> float:
 def compute_plan(
     demand_rows: list[dict[str, Any]],
     available_roll_rows: list[dict[str, Any]],
+    require_optimal: bool = False,
 ) -> CuttingPlan:
     demand, available_rolls = parse_inputs(demand_rows, available_roll_rows)
     demand = _merge_demand(demand)
@@ -88,12 +90,13 @@ def compute_plan(
                 f"No available roll is wide enough for demand width {demand_item.width:g}"
             )
 
-    return _solve_with_ortools(demand, available_rolls)
+    return _solve_with_ortools(demand, available_rolls, require_optimal=require_optimal)
 
 
 def _solve_with_ortools(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    require_optimal: bool = False,
 ) -> CuttingPlan:
     try:
         from ortools.sat.python import cp_model
@@ -185,12 +188,17 @@ def _solve_with_ortools(
 
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = SOLVER_TIME_LIMIT_SECONDS
-    solver.parameters.num_search_workers = 8
+    solver.parameters.num_search_workers = SOLVER_NUM_SEARCH_WORKERS
     status = solver.Solve(model)
     status_name = solver.StatusName(status)
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         raise ValueError(f"No feasible cutting plan found. Solver status: {status_name}")
+    if require_optimal and status != cp_model.OPTIMAL:
+        raise ValueError(
+            "No proven optimal cutting plan found within the solver time limit. "
+            f"Solver status: {status_name}"
+        )
 
     roll_plans = _extract_roll_plans(
         solver=solver,

@@ -15,6 +15,8 @@ The model treats each source roll as having uniform mass across its width. For e
 
 The primary objective is to minimize total source-roll mass consumed.
 
+The CP-SAT solver is configured to use 32 search workers.
+
 By default, reported waste is unused-width waste only. Extra mass produced for a demanded width is not counted as waste in this view.
 
 The app also has a checkbox to report total waste as all mass over required demand:
@@ -25,7 +27,7 @@ source mass used - required demand mass
 
 Pattern waste always uses the unused-width definition.
 
-`OPTIMAL` means OR-Tools proved the best solution within the configured search. `FEASIBLE` means it found a valid plan but did not prove optimality before the current time limit.
+The "Require proven optimal solution" checkbox only accepts `OPTIMAL` solver results. `OPTIMAL` means OR-Tools proved the best solution within the configured search. `FEASIBLE` means it found a valid plan but did not prove optimality before the current time limit.
 
 ## Upload Format
 
