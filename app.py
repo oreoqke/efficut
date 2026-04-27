@@ -1,21 +1,36 @@
 from __future__ import annotations
 
+import hashlib
+import time
+from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
 
 import pandas as pd
 import streamlit as st
 
-from planner import CuttingPlan, compute_plan
+from planner import DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS, CuttingPlan, compute_plan
 
 
 st.set_page_config(page_title="Efficut Prototype", layout="wide")
 STATE_SCHEMA_VERSION = 2
 
 
+@dataclass
+class SolverJob:
+    result_queue: Queue
+    stop_event: Event
+    thread: Thread
+    started_at: float
+    inputs: tuple[list[dict[str, object]], list[dict[str, object]], bool, float | None]
+
+
 def main() -> None:
     st.title("Efficut Prototype")
 
     _initialize_state()
+    _collect_solver_job()
     _render_upload_controls()
 
     left, right = st.columns([1, 1], gap="large")
@@ -80,39 +95,53 @@ def main() -> None:
         ),
     )
     require_optimal_solution = st.checkbox(
-        "Require proven optimal solution",
+        "Find proven optimal solution",
         help=(
-            "Only accept a plan when OR-Tools proves it is optimal within the solver time limit. "
-            "If unchecked, the app can show the best feasible plan found before the time limit."
+            "Run until OR-Tools proves the best possible plan. "
+            "Use Interrupt run if you need to stop it."
         ),
     )
+    feasible_time_limit_seconds = None
+    if not require_optimal_solution:
+        feasible_time_limit_seconds = st.number_input(
+            "Feasible search time limit (seconds)",
+            min_value=1.0,
+            value=float(DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS),
+            step=5.0,
+            help="When optimal search is off, return the best feasible plan found within this time.",
+        )
     demand_rows = _rows_from_dataframe(demand_df)
     available_rows = _rows_from_dataframe(available_df)
+    solver_job = st.session_state.get("solver_job")
+    solver_running = _solver_job_is_running(solver_job)
 
-    if st.button("Compute plan", type="primary"):
-        try:
-            plan = compute_plan(
-                demand_rows,
-                available_rows,
-                require_optimal=require_optimal_solution,
-            )
-        except (RuntimeError, ValueError) as exc:
-            st.error(str(exc))
-            return
-
-        st.session_state.current_plan = plan
-        st.session_state.current_plan_inputs = (
+    if st.button("Compute plan", type="primary", disabled=solver_running):
+        _start_solver_job(
             demand_rows,
             available_rows,
             require_optimal_solution,
+            feasible_time_limit_seconds,
         )
+        st.rerun()
+
+    solver_job = st.session_state.get("solver_job")
+    solver_running = _solver_job_is_running(solver_job)
+    if solver_running:
+        _render_running_solver(use_over_required_total_waste)
+    elif st.session_state.get("solver_error"):
+        st.error(st.session_state.solver_error)
 
     if st.session_state.get("current_plan_inputs") == (
         demand_rows,
         available_rows,
         require_optimal_solution,
+        feasible_time_limit_seconds,
     ):
-        _render_plan(st.session_state.current_plan, use_over_required_total_waste)
+        _render_plan(
+            st.session_state.current_plan,
+            use_over_required_total_waste,
+            st.session_state.get("current_plan_elapsed_seconds"),
+        )
 
 
 def _initialize_state() -> None:
@@ -144,6 +173,155 @@ def _initialize_state() -> None:
         st.session_state.input_revision = 0
 
 
+def _start_solver_job(
+    demand_rows: list[dict[str, object]],
+    available_rows: list[dict[str, object]],
+    require_optimal: bool,
+    feasible_time_limit_seconds: float | None,
+) -> None:
+    result_queue = Queue()
+    stop_event = Event()
+    thread = Thread(
+        target=_run_solver_job,
+        args=(
+            result_queue,
+            stop_event,
+            demand_rows,
+            available_rows,
+            require_optimal,
+            feasible_time_limit_seconds,
+        ),
+        daemon=True,
+    )
+    st.session_state.solver_job = SolverJob(
+        result_queue=result_queue,
+        stop_event=stop_event,
+        thread=thread,
+        started_at=time.monotonic(),
+        inputs=(demand_rows, available_rows, require_optimal, feasible_time_limit_seconds),
+    )
+    st.session_state.current_plan = None
+    st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_elapsed_seconds = None
+    st.session_state.intermediate_plan = None
+    st.session_state.intermediate_plan_inputs = None
+    st.session_state.intermediate_plan_elapsed_seconds = None
+    st.session_state.solver_error = None
+    thread.start()
+
+
+def _run_solver_job(
+    result_queue: Queue,
+    stop_event: Event,
+    demand_rows: list[dict[str, object]],
+    available_rows: list[dict[str, object]],
+    require_optimal: bool,
+    feasible_time_limit_seconds: float | None,
+) -> None:
+    def publish_progress(plan: CuttingPlan) -> None:
+        result_queue.put(("progress", plan))
+
+    try:
+        plan = compute_plan(
+            demand_rows,
+            available_rows,
+            require_optimal=require_optimal,
+            time_limit_seconds=feasible_time_limit_seconds,
+            stop_event=stop_event,
+            progress_callback=publish_progress,
+        )
+    except Exception as exc:
+        result_queue.put(("error", exc))
+        return
+
+    result_queue.put(("success", plan))
+
+
+def _collect_solver_job() -> None:
+    job = st.session_state.get("solver_job")
+    if job is None:
+        return
+
+    final_status = None
+    final_payload = None
+    while True:
+        try:
+            status, payload = job.result_queue.get_nowait()
+        except Empty:
+            break
+
+        if status == "progress":
+            st.session_state.intermediate_plan = payload
+            st.session_state.intermediate_plan_inputs = job.inputs
+            st.session_state.intermediate_plan_elapsed_seconds = time.monotonic() - job.started_at
+            continue
+
+        final_status = status
+        final_payload = payload
+
+    if final_status is None:
+        if job.thread.is_alive():
+            return
+        final_status = "error"
+        final_payload = RuntimeError("Solver stopped without returning a result.")
+
+    st.session_state.solver_job = None
+    st.session_state.current_plan_elapsed_seconds = time.monotonic() - job.started_at
+    if final_status == "success":
+        st.session_state.current_plan = final_payload
+        st.session_state.current_plan_inputs = job.inputs
+        st.session_state.intermediate_plan = None
+        st.session_state.intermediate_plan_inputs = None
+        st.session_state.intermediate_plan_elapsed_seconds = None
+        st.session_state.solver_error = None
+    else:
+        st.session_state.solver_error = str(final_payload)
+
+
+def _solver_job_is_running(job: SolverJob | None) -> bool:
+    return job is not None and job.thread.is_alive()
+
+
+def _render_running_solver_body(use_over_required_total_waste: bool) -> None:
+    _collect_solver_job()
+    job = st.session_state.get("solver_job")
+    if not _solver_job_is_running(job):
+        st.rerun()
+        return
+
+    elapsed_seconds = time.monotonic() - job.started_at
+    timer_col, button_col = st.columns([1, 1])
+    timer_col.metric("Solver running", _format_duration(elapsed_seconds))
+    if job.stop_event.is_set():
+        button_col.warning("Interrupt requested. Waiting for solver to stop.")
+    elif button_col.button("Interrupt run"):
+        job.stop_event.set()
+        st.rerun()
+
+    if st.session_state.get("intermediate_plan_inputs") == job.inputs:
+        _render_plan(
+            st.session_state.intermediate_plan,
+            use_over_required_total_waste,
+            st.session_state.get("intermediate_plan_elapsed_seconds"),
+            title="Intermediate plan",
+        )
+
+
+if hasattr(st, "fragment"):
+    _render_running_solver = st.fragment(run_every="1s")(_render_running_solver_body)
+else:
+    _render_running_solver = _render_running_solver_body
+
+
+def _format_duration(seconds: float) -> str:
+    whole_seconds = max(0, int(seconds))
+    minutes, seconds = divmod(whole_seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:d}:{seconds:02d}"
+
+
 def _render_upload_controls() -> None:
     with st.expander("Upload inputs", expanded=False):
         st.caption(
@@ -156,19 +334,46 @@ def _render_upload_controls() -> None:
         )
 
         if uploaded_file is None:
+            st.session_state.uploaded_file_signature = None
             return
 
-        if st.button("Load uploaded inputs"):
-            try:
-                demand_df, available_df = _load_input_file(uploaded_file)
-            except ValueError as exc:
-                st.error(str(exc))
-                return
+        signature = _uploaded_file_signature(uploaded_file)
+        if st.session_state.get("uploaded_file_signature") == signature:
+            if st.session_state.get("upload_error"):
+                st.error(st.session_state.upload_error)
+            return
 
-            st.session_state.demand_rows = _rows_from_dataframe(demand_df)
-            st.session_state.available_rows = _rows_from_dataframe(available_df)
-            st.session_state.input_revision += 1
-            st.rerun()
+        uploaded_file.seek(0)
+        try:
+            demand_df, available_df = _load_input_file(uploaded_file)
+        except ValueError as exc:
+            st.session_state.uploaded_file_signature = signature
+            st.session_state.upload_error = str(exc)
+            st.error(str(exc))
+            return
+
+        st.session_state.uploaded_file_signature = signature
+        st.session_state.upload_error = None
+        st.session_state.demand_rows = _rows_from_dataframe(demand_df)
+        st.session_state.available_rows = _rows_from_dataframe(available_df)
+        st.session_state.input_revision += 1
+        st.session_state.current_plan = None
+        st.session_state.current_plan_inputs = None
+        st.session_state.current_plan_elapsed_seconds = None
+        st.session_state.intermediate_plan = None
+        st.session_state.intermediate_plan_inputs = None
+        st.session_state.intermediate_plan_elapsed_seconds = None
+        st.session_state.solver_error = None
+        st.rerun()
+
+
+def _uploaded_file_signature(uploaded_file: object) -> tuple[str, int, str]:
+    content = uploaded_file.getvalue()
+    return (
+        uploaded_file.name,
+        len(content),
+        hashlib.sha256(content).hexdigest(),
+    )
 
 
 def _load_input_file(uploaded_file: object) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -278,10 +483,18 @@ def _rows_from_dataframe(df: pd.DataFrame) -> list[dict[str, object]]:
     return [row for row in rows if any(value not in (None, "") for value in row.values())]
 
 
-def _render_plan(plan: CuttingPlan, use_over_required_total_waste: bool) -> None:
+def _render_plan(
+    plan: CuttingPlan,
+    use_over_required_total_waste: bool,
+    solver_elapsed_seconds: float | None = None,
+    title: str = "Computed plan",
+) -> None:
     st.divider()
-    st.subheader("Computed plan")
-    st.caption(f"Solver status: {plan.solver_status}")
+    st.subheader(title)
+    status_text = f"Solver status: {plan.solver_status}"
+    if solver_elapsed_seconds is not None:
+        status_text += f" | Solver time: {_format_duration(solver_elapsed_seconds)}"
+    st.caption(status_text)
     total_waste_mass = plan.total_waste_mass_tons
     total_waste_percent = plan.total_waste_percent
     waste_definition = "Unused-width waste"
@@ -298,6 +511,7 @@ def _render_plan(plan: CuttingPlan, use_over_required_total_waste: bool) -> None
         "Total waste",
         f"{total_waste_mass:.2f} t",
         f"{total_waste_percent:.1f}%",
+        delta_color="inverse",
     )
     st.caption(f"Total waste definition: {waste_definition}. Pattern waste always uses unused width.")
 

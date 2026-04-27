@@ -3,12 +3,14 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from math import ceil, floor, isnan
-from typing import Any
+from threading import Event, Thread
+from typing import Any, Callable
 
 WIDTH_SCALE = 1000
 MASS_SCALE = 1000
-SOLVER_TIME_LIMIT_SECONDS = 60.0
+DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS = 30.0
 SOLVER_NUM_SEARCH_WORKERS = 32
+INTERMEDIATE_SOLUTION_INTERVAL_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,9 @@ def compute_plan(
     demand_rows: list[dict[str, Any]],
     available_roll_rows: list[dict[str, Any]],
     require_optimal: bool = False,
+    time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    stop_event: Event | None = None,
+    progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
     demand, available_rolls = parse_inputs(demand_rows, available_roll_rows)
     demand = _merge_demand(demand)
@@ -90,13 +95,23 @@ def compute_plan(
                 f"No available roll is wide enough for demand width {demand_item.width:g}"
             )
 
-    return _solve_with_ortools(demand, available_rolls, require_optimal=require_optimal)
+    return _solve_with_ortools(
+        demand,
+        available_rolls,
+        require_optimal=require_optimal,
+        time_limit_seconds=None if require_optimal else time_limit_seconds,
+        stop_event=stop_event,
+        progress_callback=progress_callback,
+    )
 
 
 def _solve_with_ortools(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
     require_optimal: bool = False,
+    time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    stop_event: Event | None = None,
+    progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
     try:
         from ortools.sat.python import cp_model
@@ -187,19 +202,111 @@ def _solve_with_ortools(
     model.Minimize(total_source_mass * primary_weight + total_produced_mass)
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = SOLVER_TIME_LIMIT_SECONDS
+    if time_limit_seconds is not None:
+        if time_limit_seconds <= 0:
+            raise ValueError("Solver time limit must be greater than zero.")
+        solver.parameters.max_time_in_seconds = time_limit_seconds
     solver.parameters.num_search_workers = SOLVER_NUM_SEARCH_WORKERS
-    status = solver.Solve(model)
+    solution_callback = None
+    if progress_callback is not None:
+        solution_callback = _make_intermediate_solution_callback(
+            demand=demand,
+            available_rolls=available_rolls,
+            cut_vars=cut_vars,
+            used_vars=used_vars,
+            production_values=production_values,
+            progress_callback=progress_callback,
+        )
+
+    stop_monitor_done = Event()
+    stop_monitor = None
+    if stop_event is not None:
+        if stop_event.is_set():
+            raise RuntimeError("Solver run was interrupted.")
+
+        def stop_solver_when_requested() -> None:
+            while not stop_monitor_done.wait(0.1):
+                if stop_event.is_set():
+                    solver.StopSearch()
+                    return
+
+        stop_monitor = Thread(target=stop_solver_when_requested, daemon=True)
+        stop_monitor.start()
+
+    try:
+        if solution_callback is None:
+            status = solver.Solve(model)
+        else:
+            status = solver.Solve(model, solution_callback)
+    finally:
+        stop_monitor_done.set()
+        if stop_monitor is not None:
+            stop_monitor.join(timeout=1.0)
+
     status_name = solver.StatusName(status)
 
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("Solver run was interrupted.")
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         raise ValueError(f"No feasible cutting plan found. Solver status: {status_name}")
     if require_optimal and status != cp_model.OPTIMAL:
-        raise ValueError(
-            "No proven optimal cutting plan found within the solver time limit. "
-            f"Solver status: {status_name}"
-        )
+        raise ValueError(f"No proven optimal cutting plan found. Solver status: {status_name}")
 
+    return _build_cutting_plan(
+        solver=solver,
+        demand=demand,
+        available_rolls=available_rolls,
+        cut_vars=cut_vars,
+        used_vars=used_vars,
+        production_values=production_values,
+        solver_status=status_name,
+    )
+
+
+def _make_intermediate_solution_callback(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    cut_vars: dict[tuple[int, int, int], Any],
+    used_vars: list[tuple[int, int, Any]],
+    production_values: list[list[int]],
+    progress_callback: Callable[[CuttingPlan], None],
+) -> Any:
+    from ortools.sat.python import cp_model
+
+    class IntermediateSolutionCallback(cp_model.CpSolverSolutionCallback):
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_publish_time = -INTERMEDIATE_SOLUTION_INTERVAL_SECONDS
+
+        def on_solution_callback(self) -> None:
+            elapsed_time = self.WallTime()
+            if elapsed_time - self.last_publish_time < INTERMEDIATE_SOLUTION_INTERVAL_SECONDS:
+                return
+
+            self.last_publish_time = elapsed_time
+            plan = _build_cutting_plan(
+                solver=self,
+                demand=demand,
+                available_rolls=available_rolls,
+                cut_vars=cut_vars,
+                used_vars=used_vars,
+                production_values=production_values,
+                solver_status="FEASIBLE (intermediate)",
+            )
+            progress_callback(plan)
+
+    return IntermediateSolutionCallback()
+
+
+def _build_cutting_plan(
+    solver: Any,
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    cut_vars: dict[tuple[int, int, int], Any],
+    used_vars: list[tuple[int, int, Any]],
+    production_values: list[list[int]],
+    solver_status: str,
+) -> CuttingPlan:
     roll_plans = _extract_roll_plans(
         solver=solver,
         demand=demand,
@@ -228,7 +335,7 @@ def _solve_with_ortools(
         else over_required_waste_mass / source_mass * 100,
         total_source_mass_tons=source_mass,
         total_required_mass_tons=required_mass,
-        solver_status=status_name,
+        solver_status=solver_status,
     )
 
 
