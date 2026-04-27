@@ -84,10 +84,10 @@ def main() -> None:
                 ),
                 "quantity": st.column_config.NumberColumn(
                     "Quantity",
-                    min_value=1,
+                    min_value=0,
                     step=1,
                     format="%d",
-                    help="Leave empty for unlimited rolls.",
+                    help="Leave empty for unlimited rolls. Use 0 for unavailable rolls.",
                 ),
             },
         )
@@ -500,6 +500,12 @@ def _render_plan(
     if solver_elapsed_seconds is not None:
         status_text += f" | Solver time: {_format_duration(solver_elapsed_seconds)}"
     st.caption(status_text)
+    if plan.total_unmet_demand_mass_tons > 0:
+        st.warning(
+            "There is no solution with 0 waste. "
+            f"{plan.total_unmet_demand_mass_tons:.2f} t "
+            f"({plan.total_unmet_demand_percent:.3f}%) remains unmet."
+        )
     total_waste_mass = plan.total_waste_mass_tons
     total_waste_percent = plan.total_waste_percent
     waste_definition = "Unused-width waste"
@@ -508,16 +514,24 @@ def _render_plan(
         total_waste_percent = plan.total_over_required_waste_percent
         waste_definition = "Mass over required demand"
 
-    metric_cols = st.columns(4)
+    has_unmet_demand = plan.total_unmet_demand_mass_tons > 0
+    metric_cols = st.columns(5 if has_unmet_demand else 4)
     metric_cols[0].metric("Demand items", len(plan.demand))
     metric_cols[1].metric("Required mass", f"{plan.total_required_mass_tons:.2f} t")
     metric_cols[2].metric("Source mass used", f"{plan.total_source_mass_tons:.2f} t")
     metric_cols[3].metric(
         "Total waste",
         f"{total_waste_mass:.2f} t",
-        f"{total_waste_percent:.1f}%",
+        f"{total_waste_percent:.3f}%",
         delta_color="inverse",
     )
+    if has_unmet_demand:
+        metric_cols[4].metric(
+            "Unmet demand",
+            f"{plan.total_unmet_demand_mass_tons:.2f} t",
+            f"{plan.total_unmet_demand_percent:.3f}%",
+            delta_color="inverse",
+        )
     st.caption(f"Total waste definition: {waste_definition}. Pattern waste always uses unused width.")
     optimization_cols = st.columns(4)
     optimization_cols[0].metric(
@@ -549,7 +563,7 @@ def _render_plan(
             f"**Pattern {index}: {roll.quantity} source roll(s), "
             f"{roll.source_width:g} width / {roll.source_mass_tons:g} t each, "
             f"pattern waste {pattern_waste_mass:.2f} t of {pattern_source_mass:.2f} t "
-            f"({roll.waste_percent:.1f}%)**"
+            f"({roll.waste_percent:.3f}%)**"
         )
         _render_roll_bar(roll.source_width, roll.cuts, roll.waste_width)
 
@@ -575,6 +589,13 @@ def _render_plan(
             use_container_width=True,
             hide_index=True,
         )
+        if plan.unmet_demand:
+            st.write("Unmet demand")
+            st.dataframe(
+                pd.DataFrame([item.__dict__ for item in plan.unmet_demand]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 
 def _format_scaled_mass(value: float | None) -> str:
@@ -597,7 +618,7 @@ def _format_waste_bound(plan: CuttingPlan) -> str:
     if mass is None or percent is None:
         return "n/a"
 
-    return f"{mass:.2f} t ({percent:.1f}%)"
+    return f"{mass:.2f} t ({percent:.3f}%)"
 
 
 def _format_possible_waste_improvement(plan: CuttingPlan) -> str:
@@ -610,7 +631,7 @@ def _format_possible_waste_improvement(plan: CuttingPlan) -> str:
     improvement_percent = max(0.0, plan.total_waste_percent - best_bound_percent)
     return (
         "The unused-width waste lower bound suggests waiting can improve that waste metric "
-        f"by at most {improvement_mass:.2f} t ({improvement_percent:.1f} percentage points)."
+        f"by at most {improvement_mass:.2f} t ({improvement_percent:.3f} percentage points)."
     )
 
 

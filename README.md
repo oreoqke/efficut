@@ -22,6 +22,7 @@ When OR-Tools finds feasible incumbents during a longer run, the latest intermed
 When "Find proven optimal solution" is checked, the solver runs without a time limit until it proves optimality or is interrupted.
 When it is unchecked, the app returns the best feasible plan found within the selected feasible search time limit.
 Results include OR-Tools' best objective bound, the current objective gap, and a lower bound for unused-width waste to show how much the plan might still improve.
+If no demand-satisfying plan exists, the app automatically solves a closest-possible plan that minimizes unmet demand first, then unused-width waste. Closest-possible plans are marked with unmet demand in the result metrics.
 
 By default, reported waste is unused-width waste only. Extra mass produced for a demanded width is not counted as waste in this view.
 
@@ -51,7 +52,7 @@ roll,60,10,2
 roll,48,8,
 ```
 
-`type=demand` rows use `width` and `mass_tons`. `type=roll` rows use `width`, `mass_tons`, and optional `quantity`; blank quantity means unlimited rolls of that width and mass.
+`type=demand` rows use `width` and `mass_tons`. `type=roll` rows use `width`, `mass_tons`, and optional `quantity`; blank quantity means unlimited rolls of that width and mass, and `quantity=0` means that roll is unavailable.
 
 For Excel workbooks, either use the combined format in one sheet or create two sheets:
 

@@ -47,6 +47,12 @@ class RollPlan:
 
 
 @dataclass(frozen=True)
+class UnmetDemand:
+    width: float
+    mass_tons: float
+
+
+@dataclass(frozen=True)
 class CuttingPlan:
     demand: list[DemandItem]
     available_rolls: list[AvailableRoll]
@@ -58,6 +64,9 @@ class CuttingPlan:
     total_over_required_waste_percent: float
     total_source_mass_tons: float
     total_required_mass_tons: float
+    total_unmet_demand_mass_tons: float
+    total_unmet_demand_percent: float
+    unmet_demand: list[UnmetDemand]
     solver_status: str
     objective_value: float | None
     best_objective_bound: float | None
@@ -96,11 +105,18 @@ def compute_plan(
     if not available_rolls:
         raise ValueError("At least one available roll row is required")
 
-    for demand_item in demand:
-        if not any(roll.width >= demand_item.width for roll in available_rolls):
-            raise ValueError(
-                f"No available roll is wide enough for demand width {demand_item.width:g}"
-            )
+    try:
+        return _solve_with_ortools(
+            demand,
+            available_rolls,
+            require_optimal=require_optimal,
+            time_limit_seconds=None if require_optimal else time_limit_seconds,
+            stop_event=stop_event,
+            progress_callback=progress_callback,
+        )
+    except ValueError as exc:
+        if not str(exc).startswith(("No feasible cutting plan found", "No available roll can")):
+            raise
 
     return _solve_with_ortools(
         demand,
@@ -109,6 +125,7 @@ def compute_plan(
         time_limit_seconds=None if require_optimal else time_limit_seconds,
         stop_event=stop_event,
         progress_callback=progress_callback,
+        allow_unmet_demand=True,
     )
 
 
@@ -119,6 +136,7 @@ def _solve_with_ortools(
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
+    allow_unmet_demand: bool = False,
 ) -> CuttingPlan:
     try:
         from ortools.sat.python import cp_model
@@ -147,7 +165,7 @@ def _solve_with_ortools(
     ]
 
     max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
-    if sum(max_slots) == 0:
+    if sum(max_slots) == 0 and not allow_unmet_demand:
         raise ValueError("No available roll can produce any demanded width")
 
     used_hint, cut_hint = _build_greedy_hint(
@@ -161,6 +179,7 @@ def _solve_with_ortools(
     source_mass_terms = []
     produced_mass_terms = []
     unused_width_waste_terms = []
+    unmet_vars = {}
 
     for roll_index, roll in enumerate(available_rolls):
         type_used_vars = []
@@ -199,19 +218,30 @@ def _solve_with_ortools(
             model.Add(first >= second)
 
     for demand_index, required_mass in enumerate(demand_mass_values):
-        model.Add(
-            sum(
-                production_values[roll_index][demand_index] * cuts
-                for (roll_index, _, cut_demand_index), cuts in cut_vars.items()
-                if cut_demand_index == demand_index
-            )
-            >= required_mass
+        produced_mass = sum(
+            production_values[roll_index][demand_index] * cuts
+            for (roll_index, _, cut_demand_index), cuts in cut_vars.items()
+            if cut_demand_index == demand_index
         )
+        if allow_unmet_demand:
+            unmet = model.NewIntVar(0, required_mass, f"unmet_d{demand_index}")
+            unmet_vars[demand_index] = unmet
+            model.Add(produced_mass + unmet >= required_mass)
+            model.AddHint(unmet, required_mass)
+        else:
+            model.Add(produced_mass >= required_mass)
 
     total_source_mass = sum(source_mass_terms)
     total_produced_mass = sum(produced_mass_terms)
     total_unused_width_waste = sum(unused_width_waste_terms)
-    model.Minimize(total_unused_width_waste)
+    if allow_unmet_demand:
+        unmet_weight = sum(
+            roll_density_values[roll_index] * roll_width_values[roll_index] * slots
+            for roll_index, slots in enumerate(max_slots)
+        ) + 1
+        model.Minimize(sum(unmet_vars.values()) * unmet_weight + total_unused_width_waste)
+    else:
+        model.Minimize(total_unused_width_waste)
 
     solver = cp_model.CpSolver()
     if time_limit_seconds is not None:
@@ -228,6 +258,8 @@ def _solve_with_ortools(
             used_vars=used_vars,
             production_values=production_values,
             progress_callback=progress_callback,
+            unmet_vars=unmet_vars,
+            allow_unmet_demand=allow_unmet_demand,
         )
 
     stop_monitor_done = Event()
@@ -271,7 +303,9 @@ def _solve_with_ortools(
         cut_vars=cut_vars,
         used_vars=used_vars,
         production_values=production_values,
-        solver_status=status_name,
+        unmet_vars=unmet_vars,
+        solver_status=_solver_status_name(status_name, allow_unmet_demand),
+        use_solver_objective_bounds=not allow_unmet_demand,
     )
 
 
@@ -282,6 +316,8 @@ def _make_intermediate_solution_callback(
     used_vars: list[tuple[int, int, Any]],
     production_values: list[list[int]],
     progress_callback: Callable[[CuttingPlan], None],
+    unmet_vars: dict[int, Any],
+    allow_unmet_demand: bool,
 ) -> Any:
     from ortools.sat.python import cp_model
 
@@ -303,7 +339,12 @@ def _make_intermediate_solution_callback(
                 cut_vars=cut_vars,
                 used_vars=used_vars,
                 production_values=production_values,
-                solver_status="FEASIBLE (intermediate)",
+                unmet_vars=unmet_vars,
+                solver_status=_solver_status_name(
+                    "FEASIBLE (intermediate)",
+                    allow_unmet_demand,
+                ),
+                use_solver_objective_bounds=not allow_unmet_demand,
             )
             progress_callback(plan)
 
@@ -317,7 +358,9 @@ def _build_cutting_plan(
     cut_vars: dict[tuple[int, int, int], Any],
     used_vars: list[tuple[int, int, Any]],
     production_values: list[list[int]],
+    unmet_vars: dict[int, Any],
     solver_status: str,
+    use_solver_objective_bounds: bool,
 ) -> CuttingPlan:
     roll_plans = _extract_roll_plans(
         solver=solver,
@@ -331,8 +374,22 @@ def _build_cutting_plan(
     source_mass = sum(plan.source_mass_tons * plan.quantity for plan in roll_plans)
     unused_width_waste_mass = sum(plan.waste_mass_tons * plan.quantity for plan in roll_plans)
     over_required_waste_mass = max(0.0, source_mass - required_mass)
-    objective_value = _solver_float(solver, "ObjectiveValue")
-    best_objective_bound = _solver_float(solver, "BestObjectiveBound")
+    unmet_demand = [
+        UnmetDemand(width=demand[index].width, mass_tons=solver.Value(variable) / MASS_SCALE)
+        for index, variable in unmet_vars.items()
+        if solver.Value(variable) > 0
+    ]
+    unmet_demand_mass = sum(item.mass_tons for item in unmet_demand)
+    objective_value = (
+        _solver_float(solver, "ObjectiveValue")
+        if use_solver_objective_bounds
+        else unused_width_waste_mass * WASTE_OBJECTIVE_SCALE
+    )
+    best_objective_bound = (
+        _solver_float(solver, "BestObjectiveBound")
+        if use_solver_objective_bounds
+        else None
+    )
     objective_gap_percent = _objective_gap_percent(objective_value, best_objective_bound)
     best_bound_unused_width_waste_mass = _scaled_mass_tons(
         best_objective_bound,
@@ -358,6 +415,11 @@ def _build_cutting_plan(
         else over_required_waste_mass / source_mass * 100,
         total_source_mass_tons=source_mass,
         total_required_mass_tons=required_mass,
+        total_unmet_demand_mass_tons=unmet_demand_mass,
+        total_unmet_demand_percent=0.0
+        if required_mass == 0
+        else unmet_demand_mass / required_mass * 100,
+        unmet_demand=unmet_demand,
         solver_status=solver_status,
         objective_value=objective_value,
         best_objective_bound=best_objective_bound,
@@ -365,6 +427,13 @@ def _build_cutting_plan(
         best_bound_unused_width_waste_mass_tons=best_bound_unused_width_waste_mass,
         best_bound_unused_width_waste_percent=best_bound_unused_width_waste_percent,
     )
+
+
+def _solver_status_name(status_name: str, allow_unmet_demand: bool) -> str:
+    if not allow_unmet_demand:
+        return status_name
+
+    return f"{status_name} (no solution with 0 waste)"
 
 
 def _solver_float(solver: Any, method_name: str) -> float | None:
@@ -545,6 +614,9 @@ def _merge_demand(demand: list[DemandItem]) -> list[DemandItem]:
 def _merge_available_rolls(rolls: list[AvailableRoll]) -> list[AvailableRoll]:
     merged: dict[tuple[float, float], int | None] = {}
     for roll in rolls:
+        if roll.quantity == 0:
+            continue
+
         key = (roll.width, roll.mass_tons)
         if key not in merged or merged[key] is None or roll.quantity is None:
             merged[key] = roll.quantity
@@ -584,7 +656,10 @@ def _parse_available_rolls(rows: list[dict[str, Any]]) -> list[AvailableRoll]:
         raw_quantity = row.get("quantity")
         quantity = None
         if not _is_blank(raw_quantity):
-            quantity = _required_positive_int(raw_quantity, f"available roll row {index} quantity")
+            quantity = _required_nonnegative_int(
+                raw_quantity,
+                f"available roll row {index} quantity",
+            )
         parsed.append(AvailableRoll(width=width, mass_tons=mass_tons, quantity=quantity))
     return parsed
 
@@ -608,6 +683,17 @@ def _required_positive_int(value: Any, field_name: str) -> int:
 
     if parsed <= 0:
         raise ValueError(f"{field_name} must be greater than zero")
+    return parsed
+
+
+def _required_nonnegative_int(value: Any, field_name: str) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a whole number") from exc
+
+    if parsed < 0:
+        raise ValueError(f"{field_name} must be zero or greater")
     return parsed
 
 
