@@ -93,6 +93,7 @@ def compute_plan(
     available_roll_rows: list[dict[str, Any]],
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    adhere_to_order: bool = True,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
@@ -111,6 +112,7 @@ def compute_plan(
             available_rolls,
             require_optimal=require_optimal,
             time_limit_seconds=None if require_optimal else time_limit_seconds,
+            adhere_to_order=adhere_to_order,
             stop_event=stop_event,
             progress_callback=progress_callback,
         )
@@ -123,6 +125,7 @@ def compute_plan(
         available_rolls,
         require_optimal=require_optimal,
         time_limit_seconds=None if require_optimal else time_limit_seconds,
+        adhere_to_order=adhere_to_order,
         stop_event=stop_event,
         progress_callback=progress_callback,
         allow_unmet_demand=True,
@@ -134,6 +137,7 @@ def _solve_with_ortools(
     available_rolls: list[AvailableRoll],
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    adhere_to_order: bool = True,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
     allow_unmet_demand: bool = False,
@@ -227,9 +231,13 @@ def _solve_with_ortools(
             unmet = model.NewIntVar(0, required_mass, f"unmet_d{demand_index}")
             unmet_vars[demand_index] = unmet
             model.Add(produced_mass + unmet >= required_mass)
+            if adhere_to_order:
+                model.Add(produced_mass <= required_mass)
             model.AddHint(unmet, required_mass)
         else:
             model.Add(produced_mass >= required_mass)
+            if adhere_to_order:
+                model.Add(produced_mass <= required_mass)
 
     total_source_mass = sum(source_mass_terms)
     total_produced_mass = sum(produced_mass_terms)

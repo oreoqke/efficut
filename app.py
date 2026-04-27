@@ -28,7 +28,7 @@ class SolverJob:
     stop_event: Event
     thread: Thread
     started_at: float
-    inputs: tuple[list[dict[str, object]], list[dict[str, object]], bool, float | None]
+    inputs: tuple[list[dict[str, object]], list[dict[str, object]], bool, float | None, bool]
 
 
 def main() -> None:
@@ -64,7 +64,7 @@ def main() -> None:
         )
 
     with right:
-        st.subheader("Available rolls")
+        st.subheader("Available rolls (None quantity means unlimited)")
         available_df = st.data_editor(
             pd.DataFrame(st.session_state.available_rows),
             num_rows="dynamic",
@@ -99,6 +99,11 @@ def main() -> None:
             "On: total waste is source mass used minus required demand mass."
         ),
     )
+    adhere_to_order = st.checkbox(
+        "Adhere to order",
+        value=True,
+        help="Do not produce more mass for a cut width after that width's demand is met.",
+    )
     require_optimal_solution = st.checkbox(
         "Find proven optimal solution",
         help=(
@@ -126,6 +131,7 @@ def main() -> None:
             available_rows,
             require_optimal_solution,
             feasible_time_limit_seconds,
+            adhere_to_order,
         )
         st.rerun()
 
@@ -141,6 +147,7 @@ def main() -> None:
         available_rows,
         require_optimal_solution,
         feasible_time_limit_seconds,
+        adhere_to_order,
     ):
         _render_plan(
             st.session_state.current_plan,
@@ -183,6 +190,7 @@ def _start_solver_job(
     available_rows: list[dict[str, object]],
     require_optimal: bool,
     feasible_time_limit_seconds: float | None,
+    adhere_to_order: bool,
 ) -> None:
     result_queue = Queue()
     stop_event = Event()
@@ -195,6 +203,7 @@ def _start_solver_job(
             available_rows,
             require_optimal,
             feasible_time_limit_seconds,
+            adhere_to_order,
         ),
         daemon=True,
     )
@@ -203,7 +212,13 @@ def _start_solver_job(
         stop_event=stop_event,
         thread=thread,
         started_at=time.monotonic(),
-        inputs=(demand_rows, available_rows, require_optimal, feasible_time_limit_seconds),
+        inputs=(
+            demand_rows,
+            available_rows,
+            require_optimal,
+            feasible_time_limit_seconds,
+            adhere_to_order,
+        ),
     )
     st.session_state.current_plan = None
     st.session_state.current_plan_inputs = None
@@ -222,6 +237,7 @@ def _run_solver_job(
     available_rows: list[dict[str, object]],
     require_optimal: bool,
     feasible_time_limit_seconds: float | None,
+    adhere_to_order: bool,
 ) -> None:
     def publish_progress(plan: CuttingPlan) -> None:
         result_queue.put(("progress", plan))
@@ -232,6 +248,7 @@ def _run_solver_job(
             available_rows,
             require_optimal=require_optimal,
             time_limit_seconds=feasible_time_limit_seconds,
+            adhere_to_order=adhere_to_order,
             stop_event=stop_event,
             progress_callback=publish_progress,
         )
