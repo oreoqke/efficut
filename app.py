@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
@@ -582,6 +583,12 @@ def _render_plan(
         use_container_width=True,
         hide_index=True,
     )
+    st.download_button(
+        "Download plan",
+        data=_build_plan_workbook(plan),
+        file_name="cutting_plan.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
     for index, roll in enumerate(plan.rolls, start=1):
         pattern_source_mass = roll.source_mass_tons * roll.quantity
@@ -656,6 +663,137 @@ def _build_production_summary(plan: CuttingPlan) -> pd.DataFrame:
         )
 
     return pd.DataFrame(rows)
+
+
+def _build_plan_workbook(plan: CuttingPlan) -> bytes:
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        _build_plan_metrics(plan).to_excel(writer, sheet_name="metrics", index=False)
+        _build_production_summary(plan).to_excel(
+            writer,
+            sheet_name="production_summary",
+            index=False,
+        )
+        _build_pattern_summary(plan).to_excel(writer, sheet_name="patterns", index=False)
+        _build_cut_detail(plan).to_excel(writer, sheet_name="cuts", index=False)
+        pd.DataFrame([item.__dict__ for item in plan.demand]).to_excel(
+            writer,
+            sheet_name="demand",
+            index=False,
+        )
+        pd.DataFrame(
+            [
+                {
+                    "width": item.width,
+                    "mass_tons": item.mass_tons,
+                    "quantity": "unlimited" if item.quantity is None else item.quantity,
+                }
+                for item in plan.available_rolls
+            ]
+        ).to_excel(writer, sheet_name="available_rolls", index=False)
+        pd.DataFrame([item.__dict__ for item in plan.unmet_demand]).to_excel(
+            writer,
+            sheet_name="unmet_demand",
+            index=False,
+        )
+
+    return output.getvalue()
+
+
+def _build_plan_metrics(plan: CuttingPlan) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {"metric": "solver_status", "value": plan.solver_status},
+            {"metric": "demand_items", "value": len(plan.demand)},
+            {"metric": "required_mass_tons", "value": round(plan.total_required_mass_tons, 3)},
+            {"metric": "source_mass_used_tons", "value": round(plan.total_source_mass_tons, 3)},
+            {"metric": "unused_width_waste_tons", "value": round(plan.total_waste_mass_tons, 3)},
+            {"metric": "unused_width_waste_percent", "value": round(plan.total_waste_percent, 3)},
+            {
+                "metric": "mass_over_required_tons",
+                "value": round(plan.total_over_required_waste_mass_tons, 3),
+            },
+            {
+                "metric": "mass_over_required_percent",
+                "value": round(plan.total_over_required_waste_percent, 3),
+            },
+            {"metric": "unmet_demand_tons", "value": round(plan.total_unmet_demand_mass_tons, 3)},
+            {"metric": "unmet_demand_percent", "value": round(plan.total_unmet_demand_percent, 3)},
+            {"metric": "objective_value_tons", "value": _scaled_mass_value(plan.objective_value)},
+            {
+                "metric": "best_objective_bound_tons",
+                "value": _scaled_mass_value(plan.best_objective_bound),
+            },
+            {"metric": "objective_gap_percent", "value": _optional_round(plan.objective_gap_percent)},
+            {
+                "metric": "best_possible_unused_width_waste_tons",
+                "value": _optional_round(plan.best_bound_unused_width_waste_mass_tons),
+            },
+            {
+                "metric": "best_possible_unused_width_waste_percent",
+                "value": _optional_round(plan.best_bound_unused_width_waste_percent),
+            },
+        ]
+    )
+
+
+def _build_pattern_summary(plan: CuttingPlan) -> pd.DataFrame:
+    rows = []
+    for pattern_index, roll in enumerate(plan.rolls, start=1):
+        rows.append(
+            {
+                "pattern": pattern_index,
+                "source_rolls": roll.quantity,
+                "source_width": roll.source_width,
+                "source_mass_tons_each": roll.source_mass_tons,
+                "cut_count_each": len(roll.cuts),
+                "waste_width_each": round(roll.waste_width, 3),
+                "waste_mass_tons_each": round(roll.waste_mass_tons, 3),
+                "waste_mass_tons_total": round(roll.waste_mass_tons * roll.quantity, 3),
+                "waste_percent_each": round(roll.waste_percent, 3),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _build_cut_detail(plan: CuttingPlan) -> pd.DataFrame:
+    rows = []
+    for pattern_index, roll in enumerate(plan.rolls, start=1):
+        cut_counts: dict[tuple[float, float], int] = {}
+        for cut in roll.cuts:
+            key = (cut.width, cut.mass_tons)
+            cut_counts[key] = cut_counts.get(key, 0) + 1
+
+        for (width, mass_tons), count in sorted(cut_counts.items(), reverse=True):
+            rows.append(
+                {
+                    "pattern": pattern_index,
+                    "source_rolls": roll.quantity,
+                    "cut_width": width,
+                    "cut_count_each": count,
+                    "cut_count_total": count * roll.quantity,
+                    "mass_tons_per_cut": round(mass_tons, 3),
+                    "mass_tons_each_pattern": round(mass_tons * count, 3),
+                    "mass_tons_total": round(mass_tons * count * roll.quantity, 3),
+                }
+            )
+
+    return pd.DataFrame(rows)
+
+
+def _scaled_mass_value(value: float | None) -> float | None:
+    if value is None:
+        return None
+
+    return round(max(0.0, value) / WASTE_OBJECTIVE_SCALE, 3)
+
+
+def _optional_round(value: float | None) -> float | None:
+    if value is None:
+        return None
+
+    return round(value, 3)
 
 
 def _format_scaled_mass(value: float | None) -> str:

@@ -43,17 +43,28 @@ The app accepts `.csv` and `.xlsx` uploads.
 
 Uploaded files load automatically when selected.
 
-For CSV, use one combined table:
+Each input describes two groups of rows:
+
+- Demand rows: cut widths that must be produced, with required mass in tons.
+- Roll rows: source roll widths and mass per roll, with optional inventory quantity.
+
+All widths use the same width unit. All masses are tons. The solver assumes each source roll has uniform mass across its width, so a cut receives mass proportional to its width.
+
+For CSV, use one combined table with these columns:
+
+- `type`: use `demand` for required cuts and `roll` for available source rolls.
+- `width`: cut width for demand rows, source roll width for roll rows.
+- `mass_tons`: required mass for demand rows, mass per roll for roll rows.
+- `quantity`: only used for roll rows. Leave blank or write `unlimited` for unlimited rolls, use `0` for unavailable rolls, or enter a positive whole number for limited inventory.
 
 ```csv
 type,width,mass_tons,quantity
 demand,24,8.5,
 demand,18,5,
+demand,12,6.25,
 roll,60,10,2
 roll,48,8,
 ```
-
-`type=demand` rows use `width` and `mass_tons`. `type=roll` rows use `width`, `mass_tons`, and optional `quantity`; blank quantity means unlimited rolls of that width and mass, and `quantity=0` means that roll is unavailable.
 
 For Excel workbooks, either use the combined format in one sheet or create two sheets:
 
