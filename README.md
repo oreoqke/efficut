@@ -13,7 +13,7 @@ streamlit run app.py
 
 The model treats each source roll as having uniform mass across its width. For example, cutting a 24-wide strip from a 60-wide, 10-ton roll produces `10 * 24 / 60 = 4` tons of that strip.
 
-The primary objective is to minimize total source-roll mass consumed.
+The primary objective is to minimize unused-width waste.
 
 The CP-SAT solver is configured to use 32 search workers.
 
@@ -21,6 +21,7 @@ While the solver is running, the app shows elapsed solve time and an interrupt b
 When OR-Tools finds feasible incumbents during a longer run, the latest intermediate plan is refreshed at most every 10 seconds.
 When "Find proven optimal solution" is checked, the solver runs without a time limit until it proves optimality or is interrupted.
 When it is unchecked, the app returns the best feasible plan found within the selected feasible search time limit.
+Results include OR-Tools' best objective bound, the current objective gap, and a lower bound for unused-width waste to show how much the plan might still improve.
 
 By default, reported waste is unused-width waste only. Extra mass produced for a demanded width is not counted as waste in this view.
 
@@ -62,5 +63,7 @@ For Excel workbooks, either use the combined format in one sheet or create two s
 Example CSV files are in `examples/`:
 
 - `basic_case.csv`: small sanity-check input.
+- `intermediate_complexity_case.csv`: mid-sized case with several compatible roll widths and constrained inventory.
 - `interesting_case.csv`: mixed constrained and unlimited rolls with widths that create several packing tradeoffs.
 - `large_complicated_scenario.csv`: larger stress scenario for future optimizer testing.
+- `very_large_complicated_case.csv`: very large stress case with many narrow demands, mixed roll widths, and constrained inventory.

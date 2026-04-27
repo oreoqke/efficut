@@ -10,7 +10,12 @@ from threading import Event, Thread
 import pandas as pd
 import streamlit as st
 
-from planner import DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS, CuttingPlan, compute_plan
+from planner import (
+    DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    WASTE_OBJECTIVE_SCALE,
+    CuttingPlan,
+    compute_plan,
+)
 
 
 st.set_page_config(page_title="Efficut Prototype", layout="wide")
@@ -514,6 +519,28 @@ def _render_plan(
         delta_color="inverse",
     )
     st.caption(f"Total waste definition: {waste_definition}. Pattern waste always uses unused width.")
+    optimization_cols = st.columns(4)
+    optimization_cols[0].metric(
+        "Unused-width objective",
+        _format_scaled_mass(plan.objective_value),
+    )
+    optimization_cols[1].metric(
+        "Best objective bound",
+        _format_scaled_mass(plan.best_objective_bound),
+    )
+    optimization_cols[2].metric(
+        "Objective gap",
+        _format_optional_percent(plan.objective_gap_percent),
+    )
+    optimization_cols[3].metric(
+        "Best possible unused-width waste",
+        _format_waste_bound(plan),
+    )
+    improvement_text = _format_possible_waste_improvement(plan)
+    st.caption(
+        "Best objective bound is OR-Tools' lower bound on unused-width waste. "
+        f"{improvement_text}"
+    )
 
     for index, roll in enumerate(plan.rolls, start=1):
         pattern_source_mass = roll.source_mass_tons * roll.quantity
@@ -548,6 +575,43 @@ def _render_plan(
             use_container_width=True,
             hide_index=True,
         )
+
+
+def _format_scaled_mass(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+
+    return f"{max(0.0, value) / WASTE_OBJECTIVE_SCALE:.2f} t"
+
+
+def _format_optional_percent(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+
+    return f"{value:.2f}%"
+
+
+def _format_waste_bound(plan: CuttingPlan) -> str:
+    mass = plan.best_bound_unused_width_waste_mass_tons
+    percent = plan.best_bound_unused_width_waste_percent
+    if mass is None or percent is None:
+        return "n/a"
+
+    return f"{mass:.2f} t ({percent:.1f}%)"
+
+
+def _format_possible_waste_improvement(plan: CuttingPlan) -> str:
+    best_bound_mass = plan.best_bound_unused_width_waste_mass_tons
+    best_bound_percent = plan.best_bound_unused_width_waste_percent
+    if best_bound_mass is None or best_bound_percent is None:
+        return "Waste improvement bound is not available yet."
+
+    improvement_mass = max(0.0, plan.total_waste_mass_tons - best_bound_mass)
+    improvement_percent = max(0.0, plan.total_waste_percent - best_bound_percent)
+    return (
+        "The unused-width waste lower bound suggests waiting can improve that waste metric "
+        f"by at most {improvement_mass:.2f} t ({improvement_percent:.1f} percentage points)."
+    )
 
 
 def _render_roll_bar(source_width: float, cuts: list[object], waste_width: float) -> None:

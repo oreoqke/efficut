@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from math import ceil, floor, isnan
+from math import ceil, floor, isfinite, isnan
 from threading import Event, Thread
 from typing import Any, Callable
 
 WIDTH_SCALE = 1000
 MASS_SCALE = 1000
+DENSITY_SCALE = 1_000_000
+WASTE_OBJECTIVE_SCALE = WIDTH_SCALE * DENSITY_SCALE
 DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS = 30.0
 SOLVER_NUM_SEARCH_WORKERS = 32
 INTERMEDIATE_SOLUTION_INTERVAL_SECONDS = 10.0
@@ -57,6 +59,11 @@ class CuttingPlan:
     total_source_mass_tons: float
     total_required_mass_tons: float
     solver_status: str
+    objective_value: float | None
+    best_objective_bound: float | None
+    objective_gap_percent: float | None
+    best_bound_unused_width_waste_mass_tons: float | None
+    best_bound_unused_width_waste_percent: float | None
 
 
 def parse_inputs(
@@ -125,6 +132,10 @@ def _solve_with_ortools(
     demand_mass_values = [_scale(item.mass_tons, MASS_SCALE) for item in demand]
     roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
     roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
+    roll_density_values = [
+        max(1, _scale(roll.mass_tons / roll.width, DENSITY_SCALE))
+        for roll in available_rolls
+    ]
     production_values = [
         [
             max(1, _scale(mass_from_roll(roll, demand_item), MASS_SCALE))
@@ -149,6 +160,7 @@ def _solve_with_ortools(
     cut_vars = {}
     source_mass_terms = []
     produced_mass_terms = []
+    unused_width_waste_terms = []
 
     for roll_index, roll in enumerate(available_rolls):
         type_used_vars = []
@@ -178,6 +190,10 @@ def _solve_with_ortools(
 
             slot_load = sum(slot_width_terms)
             model.Add(slot_load <= roll_width_values[roll_index] * used)
+            unused_width_waste_terms.append(
+                roll_density_values[roll_index]
+                * (roll_width_values[roll_index] * used - slot_load)
+            )
 
         for first, second in zip(type_used_vars, type_used_vars[1:]):
             model.Add(first >= second)
@@ -194,12 +210,8 @@ def _solve_with_ortools(
 
     total_source_mass = sum(source_mass_terms)
     total_produced_mass = sum(produced_mass_terms)
-    max_possible_source_mass = sum(
-        roll_mass_values[roll_index] * slots
-        for roll_index, slots in enumerate(max_slots)
-    )
-    primary_weight = max_possible_source_mass + sum(demand_mass_values) + 1
-    model.Minimize(total_source_mass * primary_weight + total_produced_mass)
+    total_unused_width_waste = sum(unused_width_waste_terms)
+    model.Minimize(total_unused_width_waste)
 
     solver = cp_model.CpSolver()
     if time_limit_seconds is not None:
@@ -319,6 +331,17 @@ def _build_cutting_plan(
     source_mass = sum(plan.source_mass_tons * plan.quantity for plan in roll_plans)
     unused_width_waste_mass = sum(plan.waste_mass_tons * plan.quantity for plan in roll_plans)
     over_required_waste_mass = max(0.0, source_mass - required_mass)
+    objective_value = _solver_float(solver, "ObjectiveValue")
+    best_objective_bound = _solver_float(solver, "BestObjectiveBound")
+    objective_gap_percent = _objective_gap_percent(objective_value, best_objective_bound)
+    best_bound_unused_width_waste_mass = _scaled_mass_tons(
+        best_objective_bound,
+    )
+    best_bound_unused_width_waste_percent = (
+        None
+        if best_bound_unused_width_waste_mass is None or source_mass == 0
+        else best_bound_unused_width_waste_mass / source_mass * 100
+    )
 
     return CuttingPlan(
         demand=demand,
@@ -336,7 +359,40 @@ def _build_cutting_plan(
         total_source_mass_tons=source_mass,
         total_required_mass_tons=required_mass,
         solver_status=solver_status,
+        objective_value=objective_value,
+        best_objective_bound=best_objective_bound,
+        objective_gap_percent=objective_gap_percent,
+        best_bound_unused_width_waste_mass_tons=best_bound_unused_width_waste_mass,
+        best_bound_unused_width_waste_percent=best_bound_unused_width_waste_percent,
     )
+
+
+def _solver_float(solver: Any, method_name: str) -> float | None:
+    try:
+        value = float(getattr(solver, method_name)())
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+
+    if not isfinite(value):
+        return None
+    return value
+
+
+def _objective_gap_percent(
+    objective_value: float | None,
+    best_objective_bound: float | None,
+) -> float | None:
+    if objective_value in (None, 0.0) or best_objective_bound is None:
+        return None
+
+    return max(0.0, (objective_value - best_objective_bound) / abs(objective_value) * 100)
+
+
+def _scaled_mass_tons(value: float | None) -> float | None:
+    if value is None:
+        return None
+
+    return max(0.0, value) / WASTE_OBJECTIVE_SCALE
 
 
 def _build_greedy_hint(
