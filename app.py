@@ -8,6 +8,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -158,6 +159,7 @@ def main() -> None:
             use_over_required_total_waste,
             st.session_state.get("current_plan_elapsed_seconds"),
         )
+        _render_improvement_trajectory(st.session_state.current_plan_inputs)
 
 
 def _initialize_state() -> None:
@@ -230,6 +232,8 @@ def _start_solver_job(
     st.session_state.intermediate_plan = None
     st.session_state.intermediate_plan_inputs = None
     st.session_state.intermediate_plan_elapsed_seconds = None
+    st.session_state.plan_history = []
+    st.session_state.plan_history_inputs = st.session_state.solver_job.inputs
     st.session_state.solver_error = None
     thread.start()
 
@@ -280,6 +284,12 @@ def _collect_solver_job() -> None:
             st.session_state.intermediate_plan = payload
             st.session_state.intermediate_plan_inputs = job.inputs
             st.session_state.intermediate_plan_elapsed_seconds = time.monotonic() - job.started_at
+            _record_plan_history(
+                job=job,
+                plan=payload,
+                elapsed_seconds=st.session_state.intermediate_plan_elapsed_seconds,
+                label="intermediate",
+            )
             continue
 
         final_status = status
@@ -296,6 +306,12 @@ def _collect_solver_job() -> None:
     if final_status == "success":
         st.session_state.current_plan = final_payload
         st.session_state.current_plan_inputs = job.inputs
+        _record_plan_history(
+            job=job,
+            plan=final_payload,
+            elapsed_seconds=st.session_state.current_plan_elapsed_seconds,
+            label="final",
+        )
         st.session_state.intermediate_plan = None
         st.session_state.intermediate_plan_inputs = None
         st.session_state.intermediate_plan_elapsed_seconds = None
@@ -331,6 +347,7 @@ def _render_running_solver_body(use_over_required_total_waste: bool) -> None:
             st.session_state.get("intermediate_plan_elapsed_seconds"),
             title="Intermediate plan",
         )
+        _render_improvement_trajectory(job.inputs)
 
 
 if hasattr(st, "fragment"):
@@ -389,6 +406,8 @@ def _render_upload_controls() -> None:
         st.session_state.intermediate_plan = None
         st.session_state.intermediate_plan_inputs = None
         st.session_state.intermediate_plan_elapsed_seconds = None
+        st.session_state.plan_history = []
+        st.session_state.plan_history_inputs = None
         st.session_state.solver_error = None
         st.rerun()
 
@@ -630,6 +649,176 @@ def _render_plan(
                 use_container_width=True,
                 hide_index=True,
             )
+
+
+def _record_plan_history(
+    job: SolverJob,
+    plan: CuttingPlan,
+    elapsed_seconds: float | None,
+    label: str,
+) -> None:
+    history = list(st.session_state.get("plan_history", []))
+    history.append(
+        {
+            "version": len(history) + 1,
+            "label": label,
+            "elapsed_seconds": max(0.0, float(elapsed_seconds or 0.0)),
+            "plan": plan,
+        }
+    )
+    st.session_state.plan_history = history
+    st.session_state.plan_history_inputs = job.inputs
+
+
+def _render_improvement_trajectory(
+    inputs: tuple[list[dict[str, object]], list[dict[str, object]], bool, float | None, bool] | None,
+) -> None:
+    if st.session_state.get("plan_history_inputs") != inputs:
+        return
+
+    history = st.session_state.get("plan_history", [])
+    if not history:
+        return
+
+    rows = _build_trajectory_rows(history)
+    trajectory_df = pd.DataFrame(rows)
+    if trajectory_df.empty:
+        return
+
+    st.divider()
+    st.subheader("Improvement trajectory")
+    st.caption(
+        "Click a point to select that solver version. Latest version is used until a point is selected."
+    )
+
+    selection = alt.selection_point(
+        name="selected_version",
+        fields=["version"],
+        on="click",
+        nearest=True,
+        clear=False,
+    )
+    tooltip = [
+        alt.Tooltip("version:O", title="Version"),
+        alt.Tooltip("label:N", title="Type"),
+        alt.Tooltip("elapsed_seconds:Q", title="Elapsed seconds", format=".1f"),
+        alt.Tooltip("unused_width_waste_tons:Q", title="Unused-width waste (t)", format=".3f"),
+        alt.Tooltip("unused_width_waste_percent:Q", title="Unused-width waste (%)", format=".3f"),
+        alt.Tooltip("objective_gap_percent:Q", title="Objective gap (%)", format=".2f"),
+        alt.Tooltip("unmet_demand_tons:Q", title="Unmet demand (t)", format=".3f"),
+    ]
+    chart = alt.Chart(trajectory_df).mark_line(
+        color="#2563eb",
+        point=alt.OverlayMarkDef(filled=True, size=95),
+    ).encode(
+        x=alt.X("elapsed_seconds:Q", title="Elapsed seconds"),
+        y=alt.Y("unused_width_waste_tons:Q", title="Unused-width waste (t)"),
+        tooltip=tooltip,
+    ).add_params(selection)
+
+    chart_event = st.altair_chart(
+        chart,
+        use_container_width=True,
+        on_select="rerun",
+        selection_mode="selected_version",
+        key="improvement_trajectory",
+    )
+    selected_version = _selected_history_version(chart_event)
+    selected_entry = _history_entry_for_version(history, selected_version) or history[-1]
+    selected_plan = selected_entry["plan"]
+    selected_label = selected_entry["label"]
+    selected_version = selected_entry["version"]
+
+    st.caption(
+        f"Selected version {selected_version} ({selected_label}) at "
+        f"{_format_duration(selected_entry['elapsed_seconds'])}."
+    )
+    download_cols = st.columns(2)
+    download_cols[0].download_button(
+        "Download selected plan",
+        data=_build_plan_workbook(selected_plan),
+        file_name=f"cutting_plan_v{selected_version}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"download_plan_v{selected_version}",
+    )
+    download_cols[1].download_button(
+        "Download selected summary",
+        data=_build_production_summary(selected_plan).to_csv(index=False).encode("utf-8"),
+        file_name=f"production_summary_v{selected_version}.csv",
+        mime="text/csv",
+        key=f"download_summary_v{selected_version}",
+    )
+
+
+def _build_trajectory_rows(history: list[dict[str, object]]) -> list[dict[str, object]]:
+    rows = []
+    for entry in history:
+        plan = entry["plan"]
+        if not isinstance(plan, CuttingPlan):
+            continue
+
+        rows.append(
+            {
+                "version": entry["version"],
+                "label": entry["label"],
+                "elapsed_seconds": entry["elapsed_seconds"],
+                "unused_width_waste_tons": round(plan.total_waste_mass_tons, 3),
+                "unused_width_waste_percent": round(plan.total_waste_percent, 3),
+                "objective_gap_percent": _optional_round(plan.objective_gap_percent),
+                "unmet_demand_tons": round(plan.total_unmet_demand_mass_tons, 3),
+            }
+        )
+
+    return rows
+
+
+def _selected_history_version(chart_event: object) -> int | None:
+    selection = getattr(chart_event, "selection", None)
+    if selection is None and isinstance(chart_event, dict):
+        selection = chart_event.get("selection")
+    if not selection:
+        return None
+
+    selected = selection.get("selected_version") if isinstance(selection, dict) else None
+    if not selected:
+        return None
+
+    if isinstance(selected, list):
+        first_selected = selected[0] if selected else None
+        if isinstance(first_selected, dict):
+            return _coerce_selected_version(first_selected.get("version"))
+        return _coerce_selected_version(first_selected)
+
+    if isinstance(selected, dict):
+        return _coerce_selected_version(selected.get("version"))
+
+    return _coerce_selected_version(selected)
+
+
+def _coerce_selected_version(value: object) -> int | None:
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value is None:
+        return None
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _history_entry_for_version(
+    history: list[dict[str, object]],
+    selected_version: int | None,
+) -> dict[str, object] | None:
+    if selected_version is None:
+        return None
+
+    for entry in history:
+        if entry.get("version") == selected_version:
+            return entry
+
+    return None
 
 
 def _build_production_summary(plan: CuttingPlan) -> pd.DataFrame:
