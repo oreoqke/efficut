@@ -1,0 +1,329 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+from planner import CuttingPlan, compute_plan
+
+
+st.set_page_config(page_title="Efficut Prototype", layout="wide")
+
+
+def main() -> None:
+    st.title("Efficut Prototype")
+
+    _initialize_state()
+    _render_upload_controls()
+
+    left, right = st.columns([1, 1], gap="large")
+
+    with left:
+        st.subheader("Required cuts")
+        demand_df = st.data_editor(
+            pd.DataFrame(st.session_state.demand_rows),
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"demand_editor_{st.session_state.input_revision}",
+            column_config={
+                "width": st.column_config.NumberColumn(
+                    "Width",
+                    min_value=0.01,
+                    step=0.5,
+                    help="Cut width for this item.",
+                ),
+                "roll_lengths": st.column_config.NumberColumn(
+                    "Roll-lengths needed",
+                    min_value=1,
+                    step=1,
+                    format="%d",
+                ),
+            },
+        )
+
+    with right:
+        st.subheader("Available rolls")
+        available_df = st.data_editor(
+            pd.DataFrame(st.session_state.available_rows),
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"available_editor_{st.session_state.input_revision}",
+            column_config={
+                "width": st.column_config.NumberColumn(
+                    "Roll width",
+                    min_value=0.01,
+                    step=0.5,
+                ),
+                "quantity": st.column_config.NumberColumn(
+                    "Quantity",
+                    min_value=1,
+                    step=1,
+                    format="%d",
+                    help="Leave empty for unlimited rolls.",
+                ),
+            },
+        )
+
+    if st.button("Compute plan", type="primary"):
+        demand_rows = _rows_from_dataframe(demand_df)
+        available_rows = _rows_from_dataframe(available_df)
+
+        try:
+            plan = compute_plan(demand_rows, available_rows)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+
+        _render_plan(plan)
+
+
+def _initialize_state() -> None:
+    if "demand_rows" not in st.session_state:
+        st.session_state.demand_rows = [
+            {"width": 24.0, "roll_lengths": 3},
+            {"width": 18.0, "roll_lengths": 2},
+            {"width": 12.0, "roll_lengths": 4},
+        ]
+    if "available_rows" not in st.session_state:
+        st.session_state.available_rows = [
+            {"width": 60.0, "quantity": 2},
+            {"width": 48.0, "quantity": None},
+        ]
+    if "input_revision" not in st.session_state:
+        st.session_state.input_revision = 0
+
+
+def _render_upload_controls() -> None:
+    with st.expander("Upload inputs", expanded=False):
+        st.caption(
+            "Upload a combined CSV or an Excel workbook. CSV rows use type=demand or type=roll."
+        )
+        uploaded_file = st.file_uploader(
+            "Input file",
+            type=["csv", "xlsx"],
+            label_visibility="collapsed",
+        )
+
+        if uploaded_file is None:
+            return
+
+        if st.button("Load uploaded inputs"):
+            try:
+                demand_df, available_df = _load_input_file(uploaded_file)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+
+            st.session_state.demand_rows = _rows_from_dataframe(demand_df)
+            st.session_state.available_rows = _rows_from_dataframe(available_df)
+            st.session_state.input_revision += 1
+            st.rerun()
+
+
+def _load_input_file(uploaded_file: object) -> tuple[pd.DataFrame, pd.DataFrame]:
+    suffix = Path(uploaded_file.name).suffix.lower()
+    if suffix == ".csv":
+        return _split_combined_input(pd.read_csv(uploaded_file))
+
+    if suffix == ".xlsx":
+        sheets = pd.read_excel(uploaded_file, sheet_name=None)
+        normalized_sheets = {_normalize_column_name(name): df for name, df in sheets.items()}
+        demand_sheet = normalized_sheets.get("demand")
+        available_sheet = normalized_sheets.get("available_rolls")
+        if available_sheet is None:
+            available_sheet = normalized_sheets.get("available")
+        if available_sheet is None:
+            available_sheet = normalized_sheets.get("rolls")
+
+        if demand_sheet is not None and available_sheet is not None:
+            return _normalize_demand_frame(demand_sheet), _normalize_available_frame(available_sheet)
+
+        if len(sheets) == 1:
+            return _split_combined_input(next(iter(sheets.values())))
+
+        raise ValueError(
+            "Excel files need sheets named demand and available_rolls, or one combined sheet."
+        )
+
+    raise ValueError("Upload a .csv or .xlsx file.")
+
+
+def _split_combined_input(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    normalized = _normalize_columns(df)
+    type_column = _find_first_column(normalized, ["type", "kind", "category", "row_type"])
+    if type_column is None:
+        raise ValueError("Combined input files need a type column with demand and roll rows.")
+
+    row_types = normalized[type_column].astype(str).str.strip().str.lower()
+    demand_df = normalized[row_types.isin({"demand", "cut", "required", "requirement"})]
+    available_df = normalized[row_types.isin({"roll", "available", "stock", "source"})]
+
+    if demand_df.empty:
+        raise ValueError("Uploaded file does not contain any demand rows.")
+    if available_df.empty:
+        raise ValueError("Uploaded file does not contain any available roll rows.")
+
+    return _normalize_demand_frame(demand_df), _normalize_available_frame(available_df)
+
+
+def _normalize_demand_frame(df: pd.DataFrame) -> pd.DataFrame:
+    normalized = _normalize_columns(df)
+    width_column = _require_column(normalized, ["width", "cut_width", "required_width"])
+    length_column = _require_column(
+        normalized,
+        ["roll_lengths", "roll_length_count", "lengths", "quantity", "count", "needed"],
+    )
+    return normalized[[width_column, length_column]].rename(
+        columns={width_column: "width", length_column: "roll_lengths"}
+    )
+
+
+def _normalize_available_frame(df: pd.DataFrame) -> pd.DataFrame:
+    normalized = _normalize_columns(df)
+    width_column = _require_column(normalized, ["width", "roll_width", "source_width"])
+    quantity_column = _find_first_column(
+        normalized,
+        ["quantity", "qty", "count", "available", "limit"],
+    )
+
+    result = normalized[[width_column]].rename(columns={width_column: "width"})
+    result["quantity"] = None if quantity_column is None else normalized[quantity_column]
+    return result
+
+
+def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    return df.rename(columns={column: _normalize_column_name(str(column)) for column in df.columns})
+
+
+def _normalize_column_name(name: str) -> str:
+    return name.strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def _find_first_column(df: pd.DataFrame, names: list[str]) -> str | None:
+    for name in names:
+        if name in df.columns:
+            return name
+    return None
+
+
+def _require_column(df: pd.DataFrame, names: list[str]) -> str:
+    column = _find_first_column(df, names)
+    if column is None:
+        raise ValueError(f"Missing required column. Expected one of: {', '.join(names)}.")
+    return column
+
+
+def _rows_from_dataframe(df: pd.DataFrame) -> list[dict[str, object]]:
+    rows = [
+        {column: (None if pd.isna(value) else value) for column, value in row.items()}
+        for row in df.to_dict(orient="records")
+    ]
+    return [row for row in rows if any(value not in (None, "") for value in row.values())]
+
+
+def _render_plan(plan: CuttingPlan) -> None:
+    st.divider()
+    st.subheader("Computed plan")
+    st.caption("The optimizer is currently stubbed, so this output is a fixed example.")
+
+    metric_cols = st.columns(3)
+    metric_cols[0].metric("Demand items", len(plan.demand))
+    metric_cols[1].metric("Roll types", len(plan.available_rolls))
+    metric_cols[2].metric("Example waste", f"{plan.total_waste_width:g}")
+
+    for index, roll in enumerate(plan.rolls, start=1):
+        st.markdown(f"**Pattern {index}: {roll.quantity} roll-length(s) from {roll.source_width:g} width**")
+        _render_roll_bar(roll.source_width, roll.cuts, roll.waste_width)
+
+    with st.expander("Parsed inputs"):
+        st.write("Demand")
+        st.dataframe(
+            pd.DataFrame([item.__dict__ for item in plan.demand]),
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.write("Available rolls")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "width": item.width,
+                        "quantity": "unlimited" if item.quantity is None else item.quantity,
+                    }
+                    for item in plan.available_rolls
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def _render_roll_bar(source_width: float, cuts: list[object], waste_width: float) -> None:
+    segments = []
+    for cut in cuts:
+        percent = cut.width / source_width * 100
+        segments.append(
+            f"""
+            <div class="cut-segment" style="width: {percent:.4f}%;">
+                <span>{cut.label}</span>
+            </div>
+            """
+        )
+
+    if waste_width > 0:
+        percent = waste_width / source_width * 100
+        segments.append(
+            f"""
+            <div class="waste-segment" style="width: {percent:.4f}%;">
+                <span>waste {waste_width:g}</span>
+            </div>
+            """
+        )
+
+    st.html(
+        f"""
+        <style>
+            .roll-bar {{
+                display: flex;
+                width: 100%;
+                height: 56px;
+                border: 1px solid #2f3a45;
+                background: #f8fafc;
+                overflow: hidden;
+                margin: 8px 0 20px;
+            }}
+            .cut-segment,
+            .waste-segment {{
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                min-width: 56px;
+                padding: 0 8px;
+                border-right: 1px solid #2f3a45;
+                font-size: 14px;
+                font-weight: 600;
+                color: #111827;
+                white-space: nowrap;
+            }}
+            .cut-segment {{
+                background: #8ecae6;
+            }}
+            .cut-segment:nth-child(2n) {{
+                background: #b7e4c7;
+            }}
+            .waste-segment {{
+                background: #e5e7eb;
+                color: #4b5563;
+                border-right: 0;
+            }}
+        </style>
+        <div class="roll-bar" aria-label="Roll width {source_width:g}">
+            {''.join(segments)}
+        </div>
+        """
+    )
+
+
+if __name__ == "__main__":
+    main()

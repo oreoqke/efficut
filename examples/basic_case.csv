@@ -1,0 +1,6 @@
+type,width,roll_lengths,quantity
+demand,24,3,
+demand,18,2,
+demand,12,4,
+roll,60,,2
+roll,48,,
