@@ -1,34 +1,44 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
-from math import isnan
+from math import ceil, floor, isnan
 from typing import Any
+
+WIDTH_SCALE = 1000
+MASS_SCALE = 1000
+SOLVER_TIME_LIMIT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
 class DemandItem:
     width: float
-    roll_lengths: int
+    mass_tons: float
 
 
 @dataclass(frozen=True)
 class AvailableRoll:
     width: float
+    mass_tons: float
     quantity: int | None = None
 
 
 @dataclass(frozen=True)
 class CutItem:
     width: float
+    mass_tons: float
     label: str
 
 
 @dataclass(frozen=True)
 class RollPlan:
     source_width: float
+    source_mass_tons: float
     quantity: int
     cuts: list[CutItem]
     waste_width: float
+    waste_mass_tons: float
+    waste_percent: float
 
 
 @dataclass(frozen=True)
@@ -37,6 +47,13 @@ class CuttingPlan:
     available_rolls: list[AvailableRoll]
     rolls: list[RollPlan]
     total_waste_width: float
+    total_waste_mass_tons: float
+    total_waste_percent: float
+    total_over_required_waste_mass_tons: float
+    total_over_required_waste_percent: float
+    total_source_mass_tons: float
+    total_required_mass_tons: float
+    solver_status: str
 
 
 def parse_inputs(
@@ -48,53 +65,340 @@ def parse_inputs(
     return demand, available_rolls
 
 
+def mass_from_roll(roll: AvailableRoll, strip: DemandItem) -> float:
+    return roll.mass_tons * strip.width / roll.width
+
+
 def compute_plan(
     demand_rows: list[dict[str, Any]],
     available_roll_rows: list[dict[str, Any]],
 ) -> CuttingPlan:
     demand, available_rolls = parse_inputs(demand_rows, available_roll_rows)
+    demand = _merge_demand(demand)
+    available_rolls = _merge_available_rolls(available_rolls)
 
-    # Placeholder output for the prototype. Replace this function body with
-    # optimization logic once the expected constraints are settled.
-    example_rolls = [
-        RollPlan(
-            source_width=60,
-            quantity=2,
-            cuts=[
-                CutItem(width=24, label="24 in"),
-                CutItem(width=18, label="18 in"),
-                CutItem(width=12, label="12 in"),
-            ],
-            waste_width=6,
-        ),
-        RollPlan(
-            source_width=48,
-            quantity=1,
-            cuts=[
-                CutItem(width=20, label="20 in"),
-                CutItem(width=20, label="20 in"),
-            ],
-            waste_width=8,
-        ),
+    if not demand:
+        raise ValueError("At least one demand row is required")
+    if not available_rolls:
+        raise ValueError("At least one available roll row is required")
+
+    for demand_item in demand:
+        if not any(roll.width >= demand_item.width for roll in available_rolls):
+            raise ValueError(
+                f"No available roll is wide enough for demand width {demand_item.width:g}"
+            )
+
+    return _solve_with_ortools(demand, available_rolls)
+
+
+def _solve_with_ortools(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+) -> CuttingPlan:
+    try:
+        from ortools.sat.python import cp_model
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "OR-Tools is not installed. Run `pip install -r requirements.txt` and try again."
+        ) from exc
+
+    model = cp_model.CpModel()
+    width_values = [_scale(item.width, WIDTH_SCALE) for item in demand]
+    demand_mass_values = [_scale(item.mass_tons, MASS_SCALE) for item in demand]
+    roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
+    roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
+    production_values = [
+        [
+            max(1, _scale(mass_from_roll(roll, demand_item), MASS_SCALE))
+            if roll.width >= demand_item.width
+            else 0
+            for demand_item in demand
+        ]
+        for roll in available_rolls
     ]
+
+    max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
+    if sum(max_slots) == 0:
+        raise ValueError("No available roll can produce any demanded width")
+
+    used_hint, cut_hint = _build_greedy_hint(
+        demand=demand,
+        available_rolls=available_rolls,
+        max_slots=max_slots,
+        production_values=production_values,
+    )
+    used_vars = []
+    cut_vars = {}
+    source_mass_terms = []
+    produced_mass_terms = []
+
+    for roll_index, roll in enumerate(available_rolls):
+        type_used_vars = []
+
+        for slot_index in range(max_slots[roll_index]):
+            used = model.NewBoolVar(f"used_r{roll_index}_s{slot_index}")
+            type_used_vars.append(used)
+            used_vars.append((roll_index, slot_index, used))
+            source_mass_terms.append(roll_mass_values[roll_index] * used)
+            model.AddHint(used, used_hint.get((roll_index, slot_index), 0))
+
+            slot_width_terms = []
+            for demand_index, demand_item in enumerate(demand):
+                max_cuts = floor(roll.width / demand_item.width)
+                if max_cuts <= 0:
+                    continue
+
+                cuts = model.NewIntVar(
+                    0,
+                    max_cuts,
+                    f"cuts_r{roll_index}_s{slot_index}_d{demand_index}",
+                )
+                cut_vars[(roll_index, slot_index, demand_index)] = cuts
+                slot_width_terms.append(width_values[demand_index] * cuts)
+                produced_mass_terms.append(production_values[roll_index][demand_index] * cuts)
+                model.AddHint(cuts, cut_hint.get((roll_index, slot_index, demand_index), 0))
+
+            slot_load = sum(slot_width_terms)
+            model.Add(slot_load <= roll_width_values[roll_index] * used)
+
+        for first, second in zip(type_used_vars, type_used_vars[1:]):
+            model.Add(first >= second)
+
+    for demand_index, required_mass in enumerate(demand_mass_values):
+        model.Add(
+            sum(
+                production_values[roll_index][demand_index] * cuts
+                for (roll_index, _, cut_demand_index), cuts in cut_vars.items()
+                if cut_demand_index == demand_index
+            )
+            >= required_mass
+        )
+
+    total_source_mass = sum(source_mass_terms)
+    total_produced_mass = sum(produced_mass_terms)
+    max_possible_source_mass = sum(
+        roll_mass_values[roll_index] * slots
+        for roll_index, slots in enumerate(max_slots)
+    )
+    primary_weight = max_possible_source_mass + sum(demand_mass_values) + 1
+    model.Minimize(total_source_mass * primary_weight + total_produced_mass)
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = SOLVER_TIME_LIMIT_SECONDS
+    solver.parameters.num_search_workers = 8
+    status = solver.Solve(model)
+    status_name = solver.StatusName(status)
+
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        raise ValueError(f"No feasible cutting plan found. Solver status: {status_name}")
+
+    roll_plans = _extract_roll_plans(
+        solver=solver,
+        demand=demand,
+        available_rolls=available_rolls,
+        cut_vars=cut_vars,
+        used_vars=used_vars,
+        production_values=production_values,
+    )
+    required_mass = sum(item.mass_tons for item in demand)
+    source_mass = sum(plan.source_mass_tons * plan.quantity for plan in roll_plans)
+    unused_width_waste_mass = sum(plan.waste_mass_tons * plan.quantity for plan in roll_plans)
+    over_required_waste_mass = max(0.0, source_mass - required_mass)
 
     return CuttingPlan(
         demand=demand,
         available_rolls=available_rolls,
-        rolls=example_rolls,
-        total_waste_width=sum(roll.waste_width * roll.quantity for roll in example_rolls),
+        rolls=roll_plans,
+        total_waste_width=sum(plan.waste_width * plan.quantity for plan in roll_plans),
+        total_waste_mass_tons=unused_width_waste_mass,
+        total_waste_percent=0.0
+        if source_mass == 0
+        else unused_width_waste_mass / source_mass * 100,
+        total_over_required_waste_mass_tons=over_required_waste_mass,
+        total_over_required_waste_percent=0.0
+        if source_mass == 0
+        else over_required_waste_mass / source_mass * 100,
+        total_source_mass_tons=source_mass,
+        total_required_mass_tons=required_mass,
+        solver_status=status_name,
     )
+
+
+def _build_greedy_hint(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    max_slots: list[int],
+    production_values: list[list[int]],
+) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int, int], int]]:
+    used_width: dict[tuple[int, int], float] = defaultdict(float)
+    cut_hint: dict[tuple[int, int, int], int] = defaultdict(int)
+
+    demand_order = sorted(range(len(demand)), key=lambda index: demand[index].width, reverse=True)
+    for demand_index in demand_order:
+        demand_item = demand[demand_index]
+        remaining_mass = _scale(demand_item.mass_tons, MASS_SCALE)
+        compatible_rolls = [
+            roll_index
+            for roll_index, roll in enumerate(available_rolls)
+            if roll.width >= demand_item.width and production_values[roll_index][demand_index] > 0
+        ]
+        compatible_rolls.sort(
+            key=lambda roll_index: (
+                available_rolls[roll_index].mass_tons
+                / production_values[roll_index][demand_index],
+                available_rolls[roll_index].width,
+            )
+        )
+
+        for roll_index in compatible_rolls:
+            roll = available_rolls[roll_index]
+            for slot_index in range(max_slots[roll_index]):
+                if remaining_mass <= 0:
+                    break
+
+                room = roll.width - used_width[(roll_index, slot_index)]
+                cuts_that_fit = floor(room / demand_item.width)
+                if cuts_that_fit <= 0:
+                    continue
+
+                mass_per_cut = production_values[roll_index][demand_index]
+                cuts_needed = ceil(remaining_mass / mass_per_cut)
+                cuts_to_add = min(cuts_that_fit, cuts_needed)
+                cut_hint[(roll_index, slot_index, demand_index)] += cuts_to_add
+                used_width[(roll_index, slot_index)] += cuts_to_add * demand_item.width
+                remaining_mass -= cuts_to_add * mass_per_cut
+
+            if remaining_mass <= 0:
+                break
+
+    used_hint = {
+        slot: 1
+        for slot, width in used_width.items()
+        if width > 0
+    }
+    return used_hint, dict(cut_hint)
+
+
+def _extract_roll_plans(
+    solver: Any,
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    cut_vars: dict[tuple[int, int, int], Any],
+    used_vars: list[tuple[int, int, Any]],
+    production_values: list[list[int]],
+) -> list[RollPlan]:
+    pattern_quantities: dict[tuple[int, tuple[int, ...]], int] = defaultdict(int)
+
+    for roll_index, slot_index, used in used_vars:
+        if solver.Value(used) == 0:
+            continue
+
+        counts = []
+        for demand_index in range(len(demand)):
+            variable = cut_vars.get((roll_index, slot_index, demand_index))
+            counts.append(0 if variable is None else solver.Value(variable))
+
+        if any(counts):
+            pattern_quantities[(roll_index, tuple(counts))] += 1
+
+    plans: list[RollPlan] = []
+    for (roll_index, counts), quantity in sorted(
+        pattern_quantities.items(),
+        key=lambda item: (
+            available_rolls[item[0][0]].width,
+            available_rolls[item[0][0]].mass_tons,
+            item[0][1],
+        ),
+        reverse=True,
+    ):
+        roll = available_rolls[roll_index]
+        cuts: list[CutItem] = []
+        used_width = 0.0
+        for demand_index, count in enumerate(counts):
+            demand_item = demand[demand_index]
+            mass_per_cut = production_values[roll_index][demand_index] / MASS_SCALE
+            for _ in range(count):
+                cuts.append(
+                    CutItem(
+                        width=demand_item.width,
+                        mass_tons=mass_per_cut,
+                        label=f"{demand_item.width:g} / {mass_per_cut:.2f}t",
+                    )
+                )
+                used_width += demand_item.width
+
+        waste_width = max(0.0, roll.width - used_width)
+        waste_mass_tons = roll.mass_tons * waste_width / roll.width
+        plans.append(
+            RollPlan(
+                source_width=roll.width,
+                source_mass_tons=roll.mass_tons,
+                quantity=quantity,
+                cuts=cuts,
+                waste_width=waste_width,
+                waste_mass_tons=waste_mass_tons,
+                waste_percent=waste_mass_tons / roll.mass_tons * 100,
+            )
+        )
+
+    return plans
+
+
+def _max_roll_slots(roll: AvailableRoll, demand: list[DemandItem]) -> int:
+    if roll.quantity is not None:
+        return roll.quantity
+
+    slots = 0
+    for demand_item in demand:
+        max_cuts = floor(roll.width / demand_item.width)
+        if max_cuts <= 0:
+            continue
+
+        mass_per_roll_for_width = roll.mass_tons * (max_cuts * demand_item.width / roll.width)
+        slots += ceil(demand_item.mass_tons / mass_per_roll_for_width)
+
+    return max(1, slots)
+
+
+def _merge_demand(demand: list[DemandItem]) -> list[DemandItem]:
+    by_width: dict[float, float] = defaultdict(float)
+    for item in demand:
+        by_width[item.width] += item.mass_tons
+
+    return [
+        DemandItem(width=width, mass_tons=mass_tons)
+        for width, mass_tons in sorted(by_width.items(), reverse=True)
+    ]
+
+
+def _merge_available_rolls(rolls: list[AvailableRoll]) -> list[AvailableRoll]:
+    merged: dict[tuple[float, float], int | None] = {}
+    for roll in rolls:
+        key = (roll.width, roll.mass_tons)
+        if key not in merged or merged[key] is None or roll.quantity is None:
+            merged[key] = roll.quantity
+        else:
+            merged[key] += roll.quantity
+
+    return [
+        AvailableRoll(width=width, mass_tons=mass_tons, quantity=quantity)
+        for (width, mass_tons), quantity in sorted(merged.items(), reverse=True)
+    ]
+
+
+def _scale(value: float, scale: int) -> int:
+    return int(round(value * scale))
 
 
 def _parse_demand(rows: list[dict[str, Any]]) -> list[DemandItem]:
     parsed: list[DemandItem] = []
     for index, row in enumerate(rows, start=1):
         width = _required_positive_float(row.get("width"), f"demand row {index} width")
-        roll_lengths = _required_positive_int(
-            row.get("roll_lengths"),
-            f"demand row {index} roll-length count",
+        mass_tons = _required_positive_float(
+            row.get("mass_tons"),
+            f"demand row {index} mass in tons",
         )
-        parsed.append(DemandItem(width=width, roll_lengths=roll_lengths))
+        parsed.append(DemandItem(width=width, mass_tons=mass_tons))
     return parsed
 
 
@@ -102,11 +406,15 @@ def _parse_available_rolls(rows: list[dict[str, Any]]) -> list[AvailableRoll]:
     parsed: list[AvailableRoll] = []
     for index, row in enumerate(rows, start=1):
         width = _required_positive_float(row.get("width"), f"available roll row {index} width")
+        mass_tons = _required_positive_float(
+            row.get("mass_tons"),
+            f"available roll row {index} mass in tons",
+        )
         raw_quantity = row.get("quantity")
         quantity = None
         if not _is_blank(raw_quantity):
             quantity = _required_positive_int(raw_quantity, f"available roll row {index} quantity")
-        parsed.append(AvailableRoll(width=width, quantity=quantity))
+        parsed.append(AvailableRoll(width=width, mass_tons=mass_tons, quantity=quantity))
     return parsed
 
 

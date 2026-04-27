@@ -1,6 +1,6 @@
-type,width,roll_lengths,quantity
-demand,24,3,
-demand,18,2,
-demand,12,4,
-roll,60,,2
-roll,48,,
+type,width,mass_tons,quantity
+demand,24,8.5,
+demand,18,5,
+demand,12,6.25,
+roll,60,10,2
+roll,48,8,

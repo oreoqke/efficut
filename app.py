@@ -9,6 +9,7 @@ from planner import CuttingPlan, compute_plan
 
 
 st.set_page_config(page_title="Efficut Prototype", layout="wide")
+STATE_SCHEMA_VERSION = 2
 
 
 def main() -> None:
@@ -33,11 +34,11 @@ def main() -> None:
                     step=0.5,
                     help="Cut width for this item.",
                 ),
-                "roll_lengths": st.column_config.NumberColumn(
-                    "Roll-lengths needed",
-                    min_value=1,
-                    step=1,
-                    format="%d",
+                "mass_tons": st.column_config.NumberColumn(
+                    "Mass needed (tons)",
+                    min_value=0.01,
+                    step=0.25,
+                    format="%.2f",
                 ),
             },
         )
@@ -55,6 +56,12 @@ def main() -> None:
                     min_value=0.01,
                     step=0.5,
                 ),
+                "mass_tons": st.column_config.NumberColumn(
+                    "Mass per roll (tons)",
+                    min_value=0.01,
+                    step=0.25,
+                    format="%.2f",
+                ),
                 "quantity": st.column_config.NumberColumn(
                     "Quantity",
                     min_value=1,
@@ -65,30 +72,54 @@ def main() -> None:
             },
         )
 
-    if st.button("Compute plan", type="primary"):
-        demand_rows = _rows_from_dataframe(demand_df)
-        available_rows = _rows_from_dataframe(available_df)
+    use_over_required_total_waste = st.checkbox(
+        "Count all mass over required demand as total waste",
+        help=(
+            "Off: waste is only unused roll width. "
+            "On: total waste is source mass used minus required demand mass."
+        ),
+    )
+    demand_rows = _rows_from_dataframe(demand_df)
+    available_rows = _rows_from_dataframe(available_df)
 
+    if st.button("Compute plan", type="primary"):
         try:
             plan = compute_plan(demand_rows, available_rows)
-        except ValueError as exc:
+        except (RuntimeError, ValueError) as exc:
             st.error(str(exc))
             return
 
-        _render_plan(plan)
+        st.session_state.current_plan = plan
+        st.session_state.current_plan_inputs = (demand_rows, available_rows)
+
+    if st.session_state.get("current_plan_inputs") == (demand_rows, available_rows):
+        _render_plan(st.session_state.current_plan, use_over_required_total_waste)
 
 
 def _initialize_state() -> None:
+    if st.session_state.get("state_schema_version") != STATE_SCHEMA_VERSION:
+        st.session_state.demand_rows = [
+            {"width": 24.0, "mass_tons": 8.5},
+            {"width": 18.0, "mass_tons": 5.0},
+            {"width": 12.0, "mass_tons": 6.25},
+        ]
+        st.session_state.available_rows = [
+            {"width": 60.0, "mass_tons": 10.0, "quantity": 2},
+            {"width": 48.0, "mass_tons": 8.0, "quantity": None},
+        ]
+        st.session_state.input_revision = st.session_state.get("input_revision", 0) + 1
+        st.session_state.state_schema_version = STATE_SCHEMA_VERSION
+
     if "demand_rows" not in st.session_state:
         st.session_state.demand_rows = [
-            {"width": 24.0, "roll_lengths": 3},
-            {"width": 18.0, "roll_lengths": 2},
-            {"width": 12.0, "roll_lengths": 4},
+            {"width": 24.0, "mass_tons": 8.5},
+            {"width": 18.0, "mass_tons": 5.0},
+            {"width": 12.0, "mass_tons": 6.25},
         ]
     if "available_rows" not in st.session_state:
         st.session_state.available_rows = [
-            {"width": 60.0, "quantity": 2},
-            {"width": 48.0, "quantity": None},
+            {"width": 60.0, "mass_tons": 10.0, "quantity": 2},
+            {"width": 48.0, "mass_tons": 8.0, "quantity": None},
         ]
     if "input_revision" not in st.session_state:
         st.session_state.input_revision = 0
@@ -170,24 +201,30 @@ def _split_combined_input(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
 def _normalize_demand_frame(df: pd.DataFrame) -> pd.DataFrame:
     normalized = _normalize_columns(df)
     width_column = _require_column(normalized, ["width", "cut_width", "required_width"])
-    length_column = _require_column(
+    mass_column = _require_column(
         normalized,
-        ["roll_lengths", "roll_length_count", "lengths", "quantity", "count", "needed"],
+        ["mass_tons", "tons", "mass", "required_mass_tons", "required_tons", "tonnage"],
     )
-    return normalized[[width_column, length_column]].rename(
-        columns={width_column: "width", length_column: "roll_lengths"}
+    return normalized[[width_column, mass_column]].rename(
+        columns={width_column: "width", mass_column: "mass_tons"}
     )
 
 
 def _normalize_available_frame(df: pd.DataFrame) -> pd.DataFrame:
     normalized = _normalize_columns(df)
     width_column = _require_column(normalized, ["width", "roll_width", "source_width"])
+    mass_column = _require_column(
+        normalized,
+        ["mass_tons", "tons", "mass", "roll_mass_tons", "tons_per_roll", "roll_tonnage"],
+    )
     quantity_column = _find_first_column(
         normalized,
         ["quantity", "qty", "count", "available", "limit"],
     )
 
-    result = normalized[[width_column]].rename(columns={width_column: "width"})
+    result = normalized[[width_column, mass_column]].rename(
+        columns={width_column: "width", mass_column: "mass_tons"}
+    )
     result["quantity"] = None if quantity_column is None else normalized[quantity_column]
     return result
 
@@ -222,18 +259,38 @@ def _rows_from_dataframe(df: pd.DataFrame) -> list[dict[str, object]]:
     return [row for row in rows if any(value not in (None, "") for value in row.values())]
 
 
-def _render_plan(plan: CuttingPlan) -> None:
+def _render_plan(plan: CuttingPlan, use_over_required_total_waste: bool) -> None:
     st.divider()
     st.subheader("Computed plan")
-    st.caption("The optimizer is currently stubbed, so this output is a fixed example.")
+    st.caption(f"Solver status: {plan.solver_status}")
+    total_waste_mass = plan.total_waste_mass_tons
+    total_waste_percent = plan.total_waste_percent
+    waste_definition = "Unused-width waste"
+    if use_over_required_total_waste:
+        total_waste_mass = plan.total_over_required_waste_mass_tons
+        total_waste_percent = plan.total_over_required_waste_percent
+        waste_definition = "Mass over required demand"
 
-    metric_cols = st.columns(3)
+    metric_cols = st.columns(4)
     metric_cols[0].metric("Demand items", len(plan.demand))
-    metric_cols[1].metric("Roll types", len(plan.available_rolls))
-    metric_cols[2].metric("Example waste", f"{plan.total_waste_width:g}")
+    metric_cols[1].metric("Required mass", f"{plan.total_required_mass_tons:.2f} t")
+    metric_cols[2].metric("Source mass used", f"{plan.total_source_mass_tons:.2f} t")
+    metric_cols[3].metric(
+        "Total waste",
+        f"{total_waste_mass:.2f} t",
+        f"{total_waste_percent:.1f}%",
+    )
+    st.caption(f"Total waste definition: {waste_definition}. Pattern waste always uses unused width.")
 
     for index, roll in enumerate(plan.rolls, start=1):
-        st.markdown(f"**Pattern {index}: {roll.quantity} roll-length(s) from {roll.source_width:g} width**")
+        pattern_source_mass = roll.source_mass_tons * roll.quantity
+        pattern_waste_mass = roll.waste_mass_tons * roll.quantity
+        st.markdown(
+            f"**Pattern {index}: {roll.quantity} source roll(s), "
+            f"{roll.source_width:g} width / {roll.source_mass_tons:g} t each, "
+            f"pattern waste {pattern_waste_mass:.2f} t of {pattern_source_mass:.2f} t "
+            f"({roll.waste_percent:.1f}%)**"
+        )
         _render_roll_bar(roll.source_width, roll.cuts, roll.waste_width)
 
     with st.expander("Parsed inputs"):
@@ -249,7 +306,8 @@ def _render_plan(plan: CuttingPlan) -> None:
                 [
                     {
                         "width": item.width,
-                        "quantity": "unlimited" if item.quantity is None else item.quantity,
+                        "mass_tons": item.mass_tons,
+                        "quantity": "unlimited" if item.quantity is None else str(item.quantity),
                     }
                     for item in plan.available_rolls
                 ]

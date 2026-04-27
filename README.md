@@ -1,6 +1,6 @@
 # Efficut Prototype
 
-Streamlit prototype for collecting cutting requirements and available roll widths.
+Streamlit prototype for collecting cutting requirements by mass and available roll inventory.
 
 ## Run
 
@@ -9,7 +9,23 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The optimization step is intentionally stubbed. `planner.py` parses and validates input rows, then returns a fixed example plan so the UI can visualize output.
+`planner.py` parses and validates input rows, then uses Google OR-Tools CP-SAT to choose source rolls and slit patterns that minimize source-roll mass used while satisfying demanded mass.
+
+The model treats each source roll as having uniform mass across its width. For example, cutting a 24-wide strip from a 60-wide, 10-ton roll produces `10 * 24 / 60 = 4` tons of that strip.
+
+The primary objective is to minimize total source-roll mass consumed.
+
+By default, reported waste is unused-width waste only. Extra mass produced for a demanded width is not counted as waste in this view.
+
+The app also has a checkbox to report total waste as all mass over required demand:
+
+```text
+source mass used - required demand mass
+```
+
+Pattern waste always uses the unused-width definition.
+
+`OPTIMAL` means OR-Tools proved the best solution within the configured search. `FEASIBLE` means it found a valid plan but did not prove optimality before the current time limit.
 
 ## Upload Format
 
@@ -18,19 +34,19 @@ The app accepts `.csv` and `.xlsx` uploads.
 For CSV, use one combined table:
 
 ```csv
-type,width,roll_lengths,quantity
-demand,24,3,
-demand,18,2,
-roll,60,,2
-roll,48,,
+type,width,mass_tons,quantity
+demand,24,8.5,
+demand,18,5,
+roll,60,10,2
+roll,48,8,
 ```
 
-`type=demand` rows use `width` and `roll_lengths`. `type=roll` rows use `width` and optional `quantity`; blank quantity means unlimited.
+`type=demand` rows use `width` and `mass_tons`. `type=roll` rows use `width`, `mass_tons`, and optional `quantity`; blank quantity means unlimited rolls of that width and mass.
 
 For Excel workbooks, either use the combined format in one sheet or create two sheets:
 
-- `demand`: columns `width`, `roll_lengths`
-- `available_rolls`: columns `width`, `quantity`
+- `demand`: columns `width`, `mass_tons`
+- `available_rolls`: columns `width`, `mass_tons`, `quantity`
 
 ## Examples
 
