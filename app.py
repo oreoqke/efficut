@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import altair as alt
 import pandas as pd
@@ -14,6 +15,8 @@ import streamlit as st
 
 from planner import (
     DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    OVER_REQUIRED_WASTE_OBJECTIVE,
+    UNUSED_WIDTH_WASTE_OBJECTIVE,
     WASTE_OBJECTIVE_SCALE,
     CuttingPlan,
     compute_plan,
@@ -30,7 +33,14 @@ class SolverJob:
     stop_event: Event
     thread: Thread
     started_at: float
-    inputs: tuple[list[dict[str, object]], list[dict[str, object]], bool, float | None, bool]
+    inputs: tuple[
+        list[dict[str, object]],
+        list[dict[str, object]],
+        bool,
+        float | None,
+        bool,
+        str,
+    ]
 
 
 def main() -> None:
@@ -97,9 +107,14 @@ def main() -> None:
     use_over_required_total_waste = st.checkbox(
         "Count all mass over required demand as total waste",
         help=(
-            "Off: waste is only unused roll width. "
-            "On: total waste is source mass used minus required demand mass."
+            "Off: optimize and report unused roll width as waste. "
+            "On: optimize and report source mass used minus required demand mass."
         ),
+    )
+    waste_objective = (
+        OVER_REQUIRED_WASTE_OBJECTIVE
+        if use_over_required_total_waste
+        else UNUSED_WIDTH_WASTE_OBJECTIVE
     )
     adhere_to_order = st.checkbox(
         "Adhere to order",
@@ -137,6 +152,7 @@ def main() -> None:
             require_optimal_solution,
             feasible_time_limit_seconds,
             adhere_to_order,
+            waste_objective,
         )
         st.rerun()
 
@@ -145,7 +161,8 @@ def main() -> None:
     if solver_running:
         _render_running_solver(use_over_required_total_waste)
     elif st.session_state.get("solver_error"):
-        st.error(st.session_state.solver_error)
+        _render_solver_error(st.session_state.solver_error)
+        _render_stopped_solver_history(use_over_required_total_waste)
 
     if st.session_state.get("current_plan_inputs") == (
         demand_rows,
@@ -153,6 +170,7 @@ def main() -> None:
         require_optimal_solution,
         feasible_time_limit_seconds,
         adhere_to_order,
+        waste_objective,
     ):
         _render_plan(
             st.session_state.current_plan,
@@ -197,6 +215,7 @@ def _start_solver_job(
     require_optimal: bool,
     feasible_time_limit_seconds: float | None,
     adhere_to_order: bool,
+    waste_objective: str,
 ) -> None:
     result_queue = Queue()
     stop_event = Event()
@@ -210,6 +229,7 @@ def _start_solver_job(
             require_optimal,
             feasible_time_limit_seconds,
             adhere_to_order,
+            waste_objective,
         ),
         daemon=True,
     )
@@ -224,6 +244,7 @@ def _start_solver_job(
             require_optimal,
             feasible_time_limit_seconds,
             adhere_to_order,
+            waste_objective,
         ),
     )
     st.session_state.current_plan = None
@@ -246,6 +267,7 @@ def _run_solver_job(
     require_optimal: bool,
     feasible_time_limit_seconds: float | None,
     adhere_to_order: bool,
+    waste_objective: str,
 ) -> None:
     def publish_progress(plan: CuttingPlan) -> None:
         result_queue.put(("progress", plan))
@@ -257,6 +279,7 @@ def _run_solver_job(
             require_optimal=require_optimal,
             time_limit_seconds=feasible_time_limit_seconds,
             adhere_to_order=adhere_to_order,
+            waste_objective=waste_objective,
             stop_event=stop_event,
             progress_callback=publish_progress,
         )
@@ -322,6 +345,37 @@ def _collect_solver_job() -> None:
 
 def _solver_job_is_running(job: SolverJob | None) -> bool:
     return job is not None and job.thread.is_alive()
+
+
+def _render_solver_error(error_message: str) -> None:
+    if error_message == "Solver run was interrupted.":
+        st.warning(error_message)
+        return
+
+    st.error(error_message)
+
+
+def _render_stopped_solver_history(use_over_required_total_waste: bool) -> None:
+    history = st.session_state.get("plan_history", [])
+    if not history:
+        return
+
+    latest_entry = history[-1]
+    latest_plan = latest_entry.get("plan")
+    if not isinstance(latest_plan, CuttingPlan):
+        return
+
+    st.info(
+        "Showing the latest solver version from the stopped run. "
+        "This history is cleared when the next run starts."
+    )
+    _render_plan(
+        latest_plan,
+        use_over_required_total_waste,
+        latest_entry.get("elapsed_seconds"),
+        title="Latest stopped-run plan",
+    )
+    _render_improvement_trajectory(st.session_state.get("plan_history_inputs"))
 
 
 def _render_running_solver_body(use_over_required_total_waste: bool) -> None:
@@ -534,6 +588,8 @@ def _render_plan(
     solver_elapsed_seconds: float | None = None,
     title: str = "Computed plan",
 ) -> None:
+    use_over_required_total_waste = plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE
+
     st.divider()
     st.subheader(title)
     status_text = f"Solver status: {plan.solver_status}"
@@ -572,10 +628,15 @@ def _render_plan(
             f"{plan.total_unmet_demand_percent:.3f}%",
             delta_color="inverse",
         )
-    st.caption(f"Total waste definition: {waste_definition}. Pattern waste always uses unused width.")
+    objective_label = _objective_waste_label(plan)
+    st.caption(
+        f"Total waste definition: {waste_definition}. "
+        f"Solver objective: {objective_label}. "
+        "Pattern waste always uses unused width."
+    )
     optimization_cols = st.columns(4)
     optimization_cols[0].metric(
-        "Unused-width objective",
+        f"{objective_label} objective",
         _format_scaled_mass(plan.objective_value),
     )
     optimization_cols[1].metric(
@@ -587,12 +648,12 @@ def _render_plan(
         _format_optional_percent(plan.objective_gap_percent),
     )
     optimization_cols[3].metric(
-        "Best possible unused-width waste",
+        f"Best possible {objective_label.lower()}",
         _format_waste_bound(plan),
     )
     improvement_text = _format_possible_waste_improvement(plan)
     st.caption(
-        "Best objective bound is OR-Tools' lower bound on unused-width waste. "
+        f"Best objective bound is OR-Tools' lower bound on {objective_label.lower()}. "
         f"{improvement_text}"
     )
 
@@ -671,7 +732,14 @@ def _record_plan_history(
 
 
 def _render_improvement_trajectory(
-    inputs: tuple[list[dict[str, object]], list[dict[str, object]], bool, float | None, bool] | None,
+    inputs: tuple[
+        list[dict[str, object]],
+        list[dict[str, object]],
+        bool,
+        float | None,
+        bool,
+        str,
+    ] | None,
 ) -> None:
     if st.session_state.get("plan_history_inputs") != inputs:
         return
@@ -684,26 +752,28 @@ def _render_improvement_trajectory(
     trajectory_df = pd.DataFrame(rows)
     if trajectory_df.empty:
         return
+    latest_plan = history[-1]["plan"]
+    objective_label = (
+        _objective_waste_label(latest_plan)
+        if isinstance(latest_plan, CuttingPlan)
+        else "Objective waste"
+    )
 
     st.divider()
     st.subheader("Improvement trajectory")
     st.caption(
-        "Click a point to select that solver version. Latest version is used until a point is selected."
-    )
-
-    selection = alt.selection_point(
-        name="selected_version",
-        fields=["version"],
-        on="click",
-        nearest=True,
-        clear=False,
+        "Each point is a solver version. The table below has one row per point."
     )
     tooltip = [
         alt.Tooltip("version:O", title="Version"),
         alt.Tooltip("label:N", title="Type"),
         alt.Tooltip("elapsed_seconds:Q", title="Elapsed seconds", format=".1f"),
+        alt.Tooltip("objective_waste_tons:Q", title=f"{objective_label} (t)", format=".3f"),
+        alt.Tooltip("objective_waste_percent:Q", title=f"{objective_label} (%)", format=".3f"),
         alt.Tooltip("unused_width_waste_tons:Q", title="Unused-width waste (t)", format=".3f"),
         alt.Tooltip("unused_width_waste_percent:Q", title="Unused-width waste (%)", format=".3f"),
+        alt.Tooltip("over_required_waste_tons:Q", title="Mass over required (t)", format=".3f"),
+        alt.Tooltip("over_required_waste_percent:Q", title="Mass over required (%)", format=".3f"),
         alt.Tooltip("objective_gap_percent:Q", title="Objective gap (%)", format=".2f"),
         alt.Tooltip("unmet_demand_tons:Q", title="Unmet demand (t)", format=".3f"),
     ]
@@ -712,41 +782,29 @@ def _render_improvement_trajectory(
         point=alt.OverlayMarkDef(filled=True, size=95),
     ).encode(
         x=alt.X("elapsed_seconds:Q", title="Elapsed seconds"),
-        y=alt.Y("unused_width_waste_tons:Q", title="Unused-width waste (t)"),
+        y=alt.Y("objective_waste_tons:Q", title=f"{objective_label} (t)"),
         tooltip=tooltip,
-    ).add_params(selection)
+    )
 
-    chart_event = st.altair_chart(
+    st.altair_chart(
         chart,
         use_container_width=True,
-        on_select="rerun",
-        selection_mode="selected_version",
         key="improvement_trajectory",
     )
-    selected_version = _selected_history_version(chart_event)
-    selected_entry = _history_entry_for_version(history, selected_version) or history[-1]
-    selected_plan = selected_entry["plan"]
-    selected_label = selected_entry["label"]
-    selected_version = selected_entry["version"]
 
-    st.caption(
-        f"Selected version {selected_version} ({selected_label}) at "
-        f"{_format_duration(selected_entry['elapsed_seconds'])}."
+    st.write("Trajectory versions")
+    table_df = _build_trajectory_table(trajectory_df)
+    st.dataframe(
+        table_df,
+        use_container_width=True,
+        hide_index=True,
     )
-    download_cols = st.columns(2)
-    download_cols[0].download_button(
-        "Download selected plan",
-        data=_build_plan_workbook(selected_plan),
-        file_name=f"cutting_plan_v{selected_version}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"download_plan_v{selected_version}",
-    )
-    download_cols[1].download_button(
-        "Download selected summary",
-        data=_build_production_summary(selected_plan).to_csv(index=False).encode("utf-8"),
-        file_name=f"production_summary_v{selected_version}.csv",
-        mime="text/csv",
-        key=f"download_summary_v{selected_version}",
+    st.download_button(
+        "Download all versions",
+        data=_build_plan_history_archive(history),
+        file_name="cutting_plan_history.zip",
+        mime="application/zip",
+        key="download_all_plan_versions",
     )
 
 
@@ -762,8 +820,15 @@ def _build_trajectory_rows(history: list[dict[str, object]]) -> list[dict[str, o
                 "version": entry["version"],
                 "label": entry["label"],
                 "elapsed_seconds": entry["elapsed_seconds"],
+                "objective_waste_tons": round(_objective_waste_mass(plan), 3),
+                "objective_waste_percent": round(_objective_waste_percent(plan), 3),
                 "unused_width_waste_tons": round(plan.total_waste_mass_tons, 3),
                 "unused_width_waste_percent": round(plan.total_waste_percent, 3),
+                "over_required_waste_tons": round(plan.total_over_required_waste_mass_tons, 3),
+                "over_required_waste_percent": round(
+                    plan.total_over_required_waste_percent,
+                    3,
+                ),
                 "objective_gap_percent": _optional_round(plan.objective_gap_percent),
                 "unmet_demand_tons": round(plan.total_unmet_demand_mass_tons, 3),
             }
@@ -772,53 +837,50 @@ def _build_trajectory_rows(history: list[dict[str, object]]) -> list[dict[str, o
     return rows
 
 
-def _selected_history_version(chart_event: object) -> int | None:
-    selection = getattr(chart_event, "selection", None)
-    if selection is None and isinstance(chart_event, dict):
-        selection = chart_event.get("selection")
-    if not selection:
-        return None
-
-    selected = selection.get("selected_version") if isinstance(selection, dict) else None
-    if not selected:
-        return None
-
-    if isinstance(selected, list):
-        first_selected = selected[0] if selected else None
-        if isinstance(first_selected, dict):
-            return _coerce_selected_version(first_selected.get("version"))
-        return _coerce_selected_version(first_selected)
-
-    if isinstance(selected, dict):
-        return _coerce_selected_version(selected.get("version"))
-
-    return _coerce_selected_version(selected)
+def _build_trajectory_table(trajectory_df: pd.DataFrame) -> pd.DataFrame:
+    table_df = trajectory_df.copy()
+    table_df["elapsed"] = table_df["elapsed_seconds"].apply(_format_duration)
+    return table_df[
+        [
+            "version",
+            "label",
+            "elapsed",
+            "objective_waste_tons",
+            "objective_waste_percent",
+            "unused_width_waste_tons",
+            "unused_width_waste_percent",
+            "over_required_waste_tons",
+            "over_required_waste_percent",
+            "objective_gap_percent",
+            "unmet_demand_tons",
+        ]
+    ]
 
 
-def _coerce_selected_version(value: object) -> int | None:
-    if isinstance(value, list):
-        value = value[0] if value else None
-    if value is None:
-        return None
+def _build_plan_history_archive(history: list[dict[str, object]]) -> bytes:
+    output = BytesIO()
+    with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "trajectory.csv",
+            pd.DataFrame(_build_trajectory_rows(history)).to_csv(index=False),
+        )
+        for entry in history:
+            plan = entry["plan"]
+            if not isinstance(plan, CuttingPlan):
+                continue
 
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+            version = int(entry["version"])
+            folder = f"version_{version:03d}"
+            archive.writestr(
+                f"{folder}/cutting_plan_v{version}.xlsx",
+                _build_plan_workbook(plan),
+            )
+            archive.writestr(
+                f"{folder}/production_summary_v{version}.csv",
+                _build_production_summary(plan).to_csv(index=False),
+            )
 
-
-def _history_entry_for_version(
-    history: list[dict[str, object]],
-    selected_version: int | None,
-) -> dict[str, object] | None:
-    if selected_version is None:
-        return None
-
-    for entry in history:
-        if entry.get("version") == selected_version:
-            return entry
-
-    return None
+    return output.getvalue()
 
 
 def _build_production_summary(plan: CuttingPlan) -> pd.DataFrame:
@@ -893,6 +955,8 @@ def _build_plan_metrics(plan: CuttingPlan) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {"metric": "solver_status", "value": plan.solver_status},
+            {"metric": "waste_objective", "value": plan.waste_objective},
+            {"metric": "waste_objective_label", "value": _objective_waste_label(plan)},
             {"metric": "demand_items", "value": len(plan.demand)},
             {"metric": "required_mass_tons", "value": round(plan.total_required_mass_tons, 3)},
             {"metric": "source_mass_used_tons", "value": round(plan.total_source_mass_tons, 3)},
@@ -914,6 +978,14 @@ def _build_plan_metrics(plan: CuttingPlan) -> pd.DataFrame:
                 "value": _scaled_mass_value(plan.best_objective_bound),
             },
             {"metric": "objective_gap_percent", "value": _optional_round(plan.objective_gap_percent)},
+            {
+                "metric": "best_possible_objective_waste_tons",
+                "value": _optional_round(plan.best_bound_objective_waste_mass_tons),
+            },
+            {
+                "metric": "best_possible_objective_waste_percent",
+                "value": _optional_round(plan.best_bound_objective_waste_percent),
+            },
             {
                 "metric": "best_possible_unused_width_waste_tons",
                 "value": _optional_round(plan.best_bound_unused_width_waste_mass_tons),
@@ -978,6 +1050,27 @@ def _scaled_mass_value(value: float | None) -> float | None:
     return round(max(0.0, value) / WASTE_OBJECTIVE_SCALE, 3)
 
 
+def _objective_waste_label(plan: CuttingPlan) -> str:
+    if plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+        return "Mass over required"
+
+    return "Unused-width waste"
+
+
+def _objective_waste_mass(plan: CuttingPlan) -> float:
+    if plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+        return plan.total_over_required_waste_mass_tons
+
+    return plan.total_waste_mass_tons
+
+
+def _objective_waste_percent(plan: CuttingPlan) -> float:
+    if plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+        return plan.total_over_required_waste_percent
+
+    return plan.total_waste_percent
+
+
 def _optional_round(value: float | None) -> float | None:
     if value is None:
         return None
@@ -1000,8 +1093,8 @@ def _format_optional_percent(value: float | None) -> str:
 
 
 def _format_waste_bound(plan: CuttingPlan) -> str:
-    mass = plan.best_bound_unused_width_waste_mass_tons
-    percent = plan.best_bound_unused_width_waste_percent
+    mass = plan.best_bound_objective_waste_mass_tons
+    percent = plan.best_bound_objective_waste_percent
     if mass is None or percent is None:
         return "n/a"
 
@@ -1009,15 +1102,16 @@ def _format_waste_bound(plan: CuttingPlan) -> str:
 
 
 def _format_possible_waste_improvement(plan: CuttingPlan) -> str:
-    best_bound_mass = plan.best_bound_unused_width_waste_mass_tons
-    best_bound_percent = plan.best_bound_unused_width_waste_percent
+    best_bound_mass = plan.best_bound_objective_waste_mass_tons
+    best_bound_percent = plan.best_bound_objective_waste_percent
     if best_bound_mass is None or best_bound_percent is None:
         return "Waste improvement bound is not available yet."
 
-    improvement_mass = max(0.0, plan.total_waste_mass_tons - best_bound_mass)
-    improvement_percent = max(0.0, plan.total_waste_percent - best_bound_percent)
+    improvement_mass = max(0.0, _objective_waste_mass(plan) - best_bound_mass)
+    improvement_percent = max(0.0, _objective_waste_percent(plan) - best_bound_percent)
     return (
-        "The unused-width waste lower bound suggests waiting can improve that waste metric "
+        f"The {_objective_waste_label(plan).lower()} lower bound suggests waiting can improve "
+        "that waste metric "
         f"by at most {improvement_mass:.2f} t ({improvement_percent:.3f} percentage points)."
     )
 

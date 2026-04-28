@@ -10,9 +10,13 @@ WIDTH_SCALE = 1000
 MASS_SCALE = 1000
 DENSITY_SCALE = 1_000_000
 WASTE_OBJECTIVE_SCALE = WIDTH_SCALE * DENSITY_SCALE
+MASS_TO_WASTE_OBJECTIVE_SCALE = WASTE_OBJECTIVE_SCALE // MASS_SCALE
 DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS = 30.0
 SOLVER_NUM_SEARCH_WORKERS = 32
 INTERMEDIATE_SOLUTION_INTERVAL_SECONDS = 10.0
+UNUSED_WIDTH_WASTE_OBJECTIVE = "unused_width"
+OVER_REQUIRED_WASTE_OBJECTIVE = "over_required_mass"
+WASTE_OBJECTIVES = {UNUSED_WIDTH_WASTE_OBJECTIVE, OVER_REQUIRED_WASTE_OBJECTIVE}
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ class UnmetDemand:
 
 @dataclass(frozen=True)
 class CuttingPlan:
+    waste_objective: str
     demand: list[DemandItem]
     available_rolls: list[AvailableRoll]
     rolls: list[RollPlan]
@@ -71,6 +76,8 @@ class CuttingPlan:
     objective_value: float | None
     best_objective_bound: float | None
     objective_gap_percent: float | None
+    best_bound_objective_waste_mass_tons: float | None
+    best_bound_objective_waste_percent: float | None
     best_bound_unused_width_waste_mass_tons: float | None
     best_bound_unused_width_waste_percent: float | None
 
@@ -94,9 +101,16 @@ def compute_plan(
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
+    waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
+    if waste_objective not in WASTE_OBJECTIVES:
+        raise ValueError(
+            "Waste objective must be one of: "
+            f"{', '.join(sorted(WASTE_OBJECTIVES))}."
+        )
+
     demand, available_rolls = parse_inputs(demand_rows, available_roll_rows)
     demand = _merge_demand(demand)
     available_rolls = _merge_available_rolls(available_rolls)
@@ -113,6 +127,7 @@ def compute_plan(
             require_optimal=require_optimal,
             time_limit_seconds=None if require_optimal else time_limit_seconds,
             adhere_to_order=adhere_to_order,
+            waste_objective=waste_objective,
             stop_event=stop_event,
             progress_callback=progress_callback,
         )
@@ -126,6 +141,7 @@ def compute_plan(
         require_optimal=require_optimal,
         time_limit_seconds=None if require_optimal else time_limit_seconds,
         adhere_to_order=adhere_to_order,
+        waste_objective=waste_objective,
         stop_event=stop_event,
         progress_callback=progress_callback,
         allow_unmet_demand=True,
@@ -138,6 +154,7 @@ def _solve_with_ortools(
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
+    waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
     allow_unmet_demand: bool = False,
@@ -262,16 +279,31 @@ def _solve_with_ortools(
                     model.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
 
     total_source_mass = sum(source_mass_terms)
-    total_produced_mass = sum(produced_mass_terms)
     total_unused_width_waste = sum(unused_width_waste_terms)
+    max_source_mass = sum(
+        roll_mass_values[roll_index] * slots
+        for roll_index, slots in enumerate(max_slots)
+    )
+    max_unused_width_waste = sum(
+        roll_density_values[roll_index] * roll_width_values[roll_index] * slots
+        for roll_index, slots in enumerate(max_slots)
+    )
+    objective_waste = total_unused_width_waste
+    if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+        over_required_mass = model.NewIntVar(
+            0,
+            max_source_mass,
+            "over_required_mass",
+        )
+        model.Add(over_required_mass >= total_source_mass - sum(demand_mass_values))
+        objective_waste = over_required_mass * MASS_TO_WASTE_OBJECTIVE_SCALE
+
     if allow_unmet_demand:
-        unmet_weight = sum(
-            roll_density_values[roll_index] * roll_width_values[roll_index] * slots
-            for roll_index, slots in enumerate(max_slots)
-        ) + 1
-        model.Minimize(sum(unmet_vars.values()) * unmet_weight + total_unused_width_waste)
+        max_over_required_waste = max_source_mass * MASS_TO_WASTE_OBJECTIVE_SCALE
+        unmet_weight = max(max_unused_width_waste, max_over_required_waste) + 1
+        model.Minimize(sum(unmet_vars.values()) * unmet_weight + objective_waste)
     else:
-        model.Minimize(total_unused_width_waste)
+        model.Minimize(objective_waste)
 
     solver = cp_model.CpSolver()
     if time_limit_seconds is not None:
@@ -290,6 +322,7 @@ def _solve_with_ortools(
             progress_callback=progress_callback,
             unmet_vars=unmet_vars,
             allow_unmet_demand=allow_unmet_demand,
+            waste_objective=waste_objective,
         )
 
     stop_monitor_done = Event()
@@ -336,6 +369,7 @@ def _solve_with_ortools(
         unmet_vars=unmet_vars,
         solver_status=_solver_status_name(status_name, allow_unmet_demand),
         use_solver_objective_bounds=not allow_unmet_demand,
+        waste_objective=waste_objective,
     )
 
 
@@ -348,6 +382,7 @@ def _make_intermediate_solution_callback(
     progress_callback: Callable[[CuttingPlan], None],
     unmet_vars: dict[int, Any],
     allow_unmet_demand: bool,
+    waste_objective: str,
 ) -> Any:
     from ortools.sat.python import cp_model
 
@@ -375,6 +410,7 @@ def _make_intermediate_solution_callback(
                     allow_unmet_demand,
                 ),
                 use_solver_objective_bounds=not allow_unmet_demand,
+                waste_objective=waste_objective,
             )
             progress_callback(plan)
 
@@ -391,6 +427,7 @@ def _build_cutting_plan(
     unmet_vars: dict[int, Any],
     solver_status: str,
     use_solver_objective_bounds: bool,
+    waste_objective: str,
 ) -> CuttingPlan:
     roll_plans = _extract_roll_plans(
         solver=solver,
@@ -410,10 +447,15 @@ def _build_cutting_plan(
         if solver.Value(variable) > 0
     ]
     unmet_demand_mass = sum(item.mass_tons for item in unmet_demand)
+    actual_objective_waste_mass = (
+        over_required_waste_mass
+        if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE
+        else unused_width_waste_mass
+    )
     objective_value = (
         _solver_float(solver, "ObjectiveValue")
         if use_solver_objective_bounds
-        else unused_width_waste_mass * WASTE_OBJECTIVE_SCALE
+        else actual_objective_waste_mass * WASTE_OBJECTIVE_SCALE
     )
     best_objective_bound = (
         _solver_float(solver, "BestObjectiveBound")
@@ -421,16 +463,27 @@ def _build_cutting_plan(
         else None
     )
     objective_gap_percent = _objective_gap_percent(objective_value, best_objective_bound)
-    best_bound_unused_width_waste_mass = _scaled_mass_tons(
+    best_bound_objective_waste_mass = _scaled_mass_tons(
         best_objective_bound,
     )
-    best_bound_unused_width_waste_percent = (
+    best_bound_objective_waste_percent = (
         None
-        if best_bound_unused_width_waste_mass is None or source_mass == 0
-        else best_bound_unused_width_waste_mass / source_mass * 100
+        if best_bound_objective_waste_mass is None or source_mass == 0
+        else best_bound_objective_waste_mass / source_mass * 100
+    )
+    best_bound_unused_width_waste_mass = (
+        best_bound_objective_waste_mass
+        if waste_objective == UNUSED_WIDTH_WASTE_OBJECTIVE
+        else None
+    )
+    best_bound_unused_width_waste_percent = (
+        best_bound_objective_waste_percent
+        if waste_objective == UNUSED_WIDTH_WASTE_OBJECTIVE
+        else None
     )
 
     return CuttingPlan(
+        waste_objective=waste_objective,
         demand=demand,
         available_rolls=available_rolls,
         rolls=roll_plans,
@@ -454,6 +507,8 @@ def _build_cutting_plan(
         objective_value=objective_value,
         best_objective_bound=best_objective_bound,
         objective_gap_percent=objective_gap_percent,
+        best_bound_objective_waste_mass_tons=best_bound_objective_waste_mass,
+        best_bound_objective_waste_percent=best_bound_objective_waste_percent,
         best_bound_unused_width_waste_mass_tons=best_bound_unused_width_waste_mass,
         best_bound_unused_width_waste_percent=best_bound_unused_width_waste_percent,
     )
