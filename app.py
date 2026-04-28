@@ -16,11 +16,14 @@ import streamlit as st
 from planner import (
     CP_SAT_BACKEND,
     DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    DEFAULT_WIGGLE_LOWER_PERCENT,
+    DEFAULT_WIGGLE_UPPER_PERCENT,
     MILP_CPU_BACKEND,
     MILP_GPU_BACKEND,
     OVER_REQUIRED_WASTE_OBJECTIVE,
     UNUSED_WIDTH_WASTE_OBJECTIVE,
     WASTE_OBJECTIVE_SCALE,
+    WIGGLE_ROOM_LOSS_OBJECTIVE,
     CuttingPlan,
     compute_plan,
 )
@@ -44,6 +47,8 @@ class SolverJob:
         bool,
         str,
         str,
+        bool,
+        list[dict[str, object]],
     ]
 
 
@@ -108,6 +113,9 @@ def main() -> None:
             },
         )
 
+    demand_rows = _rows_from_dataframe(demand_df)
+    available_rows = _rows_from_dataframe(available_df)
+
     use_over_required_total_waste = st.checkbox(
         "Count all mass over required demand as total waste",
         help=(
@@ -154,6 +162,18 @@ def main() -> None:
             "GPU MILP solves cannot be interrupted mid-solve from this app yet. "
             "For GPU runs, feasible mode with a time limit is safer."
         )
+    use_wiggle_room = st.checkbox(
+        "Use wiggle-room",
+        help=(
+            "Allow each width to underproduce down to its lower bound and "
+            "overproduce freely up to its upper bound. Mass produced above the "
+            "upper bound is counted as waste in the mass-over-required objective."
+        ),
+    )
+    wiggle_room_rows: list[dict[str, object]] = []
+    if use_wiggle_room:
+        wiggle_room_rows = _render_wiggle_room_editor(demand_rows)
+
     feasible_time_limit_seconds = None
     if not require_optimal_solution:
         feasible_time_limit_seconds = st.number_input(
@@ -163,8 +183,6 @@ def main() -> None:
             step=5.0,
             help="When optimal search is off, return the best feasible plan found within this time.",
         )
-    demand_rows = _rows_from_dataframe(demand_df)
-    available_rows = _rows_from_dataframe(available_df)
     solver_job = st.session_state.get("solver_job")
     solver_running = _solver_job_is_running(solver_job)
 
@@ -177,6 +195,8 @@ def main() -> None:
             adhere_to_order,
             waste_objective,
             solver_backend,
+            use_wiggle_room,
+            wiggle_room_rows,
         )
         st.rerun()
 
@@ -196,6 +216,8 @@ def main() -> None:
         adhere_to_order,
         waste_objective,
         solver_backend,
+        use_wiggle_room,
+        wiggle_room_rows,
     ):
         _render_plan(
             st.session_state.current_plan,
@@ -242,6 +264,8 @@ def _start_solver_job(
     adhere_to_order: bool,
     waste_objective: str,
     solver_backend: str,
+    use_wiggle_room: bool,
+    wiggle_room_rows: list[dict[str, object]],
 ) -> None:
     result_queue = Queue()
     stop_event = Event()
@@ -257,6 +281,8 @@ def _start_solver_job(
             adhere_to_order,
             waste_objective,
             solver_backend,
+            use_wiggle_room,
+            wiggle_room_rows,
         ),
         daemon=True,
     )
@@ -273,6 +299,8 @@ def _start_solver_job(
             adhere_to_order,
             waste_objective,
             solver_backend,
+            use_wiggle_room,
+            wiggle_room_rows,
         ),
     )
     st.session_state.current_plan = None
@@ -297,6 +325,8 @@ def _run_solver_job(
     adhere_to_order: bool,
     waste_objective: str,
     solver_backend: str,
+    use_wiggle_room: bool,
+    wiggle_room_rows: list[dict[str, object]],
 ) -> None:
     def publish_progress(plan: CuttingPlan) -> None:
         result_queue.put(("progress", plan))
@@ -310,6 +340,8 @@ def _run_solver_job(
             adhere_to_order=adhere_to_order,
             waste_objective=waste_objective,
             solver_backend=solver_backend,
+            use_wiggle_room=use_wiggle_room,
+            wiggle_room_rows=wiggle_room_rows,
             stop_event=stop_event,
             progress_callback=publish_progress,
         )
@@ -459,6 +491,65 @@ def _format_solver_backend(solver_backend: str) -> str:
         MILP_GPU_BACKEND: "MILP GPU (NVIDIA cuOpt)",
     }
     return labels.get(solver_backend, solver_backend)
+
+
+def _render_wiggle_room_editor(demand_rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    widths = []
+    seen_widths = set()
+    for row in demand_rows:
+        try:
+            width = float(row.get("width"))
+        except (TypeError, ValueError):
+            continue
+        if width <= 0 or width in seen_widths:
+            continue
+        seen_widths.add(width)
+        widths.append(width)
+
+    if not widths:
+        st.info("Enter at least one demand width to configure wiggle-room bounds.")
+        return []
+
+    widths.sort(reverse=True)
+    signature = hashlib.sha256(
+        ",".join(f"{width:g}" for width in widths).encode("utf-8")
+    ).hexdigest()[:12]
+    bounds_df = st.data_editor(
+        pd.DataFrame(
+            [
+                {
+                    "width": width,
+                    "lower_percent": DEFAULT_WIGGLE_LOWER_PERCENT,
+                    "upper_percent": DEFAULT_WIGGLE_UPPER_PERCENT,
+                }
+                for width in widths
+            ]
+        ),
+        use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        disabled=["width"],
+        key=f"wiggle_room_editor_{signature}",
+        column_config={
+            "width": st.column_config.NumberColumn("Width", format="%g"),
+            "lower_percent": st.column_config.NumberColumn(
+                "Lower bound (% under)",
+                min_value=0.0,
+                max_value=100.0,
+                step=1.0,
+                format="%.2f",
+                help="Hard lower tolerance. 0 means produce at least the full required mass.",
+            ),
+            "upper_percent": st.column_config.NumberColumn(
+                "Upper bound (% over)",
+                min_value=0.0,
+                step=1.0,
+                format="%.2f",
+                help="Mass above this tolerance is counted as waste.",
+            ),
+        },
+    )
+    return _rows_from_dataframe(bounds_df)
 
 
 def _render_upload_controls() -> None:
@@ -630,7 +721,10 @@ def _render_plan(
     solver_elapsed_seconds: float | None = None,
     title: str = "Computed plan",
 ) -> None:
-    use_over_required_total_waste = plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE
+    use_over_required_total_waste = plan.waste_objective in {
+        OVER_REQUIRED_WASTE_OBJECTIVE,
+        WIGGLE_ROOM_LOSS_OBJECTIVE,
+    }
 
     st.divider()
     st.subheader(title)
@@ -653,10 +747,14 @@ def _render_plan(
     if use_over_required_total_waste:
         total_waste_mass = plan.total_over_required_waste_mass_tons
         total_waste_percent = plan.total_over_required_waste_percent
-        waste_definition = "Mass over required demand"
+        waste_definition = (
+            "Unused-width waste plus mass above wiggle-room upper bounds"
+            if _plan_uses_wiggle_room(plan)
+            else "Mass over required demand"
+        )
 
     has_unmet_demand = plan.total_unmet_demand_mass_tons > 0
-    metric_cols = st.columns(5 if has_unmet_demand else 4)
+    metric_cols = st.columns(6 if has_unmet_demand else 5)
     metric_cols[0].metric("Demand items", len(plan.demand))
     metric_cols[1].metric("Required mass", f"{plan.total_required_mass_tons:.2f} t")
     metric_cols[2].metric("Source mass used", f"{plan.total_source_mass_tons:.2f} t")
@@ -666,8 +764,14 @@ def _render_plan(
         f"{total_waste_percent:.3f}%",
         delta_color="inverse",
     )
+    metric_cols[4].metric(
+        "Unused-edge waste",
+        f"{plan.total_waste_mass_tons:.2f} t",
+        f"{plan.total_waste_percent:.3f}%",
+        delta_color="inverse",
+    )
     if has_unmet_demand:
-        metric_cols[4].metric(
+        metric_cols[5].metric(
             "Unmet demand",
             f"{plan.total_unmet_demand_mass_tons:.2f} t",
             f"{plan.total_unmet_demand_percent:.3f}%",
@@ -733,6 +837,12 @@ def _render_plan(
             use_container_width=True,
             hide_index=True,
         )
+        st.write("Wiggle-room bounds")
+        st.dataframe(
+            pd.DataFrame([item.__dict__ for item in plan.wiggle_room]),
+            use_container_width=True,
+            hide_index=True,
+        )
         st.write("Available rolls")
         st.dataframe(
             pd.DataFrame(
@@ -785,6 +895,8 @@ def _render_improvement_trajectory(
         bool,
         str,
         str,
+        bool,
+        list[dict[str, object]],
     ] | None,
 ) -> None:
     if st.session_state.get("plan_history_inputs") != inputs:
@@ -940,11 +1052,14 @@ def _build_production_summary(plan: CuttingPlan) -> pd.DataFrame:
             )
 
     unmet_by_width = {item.width: item.mass_tons for item in plan.unmet_demand}
+    wiggle_by_width = {item.width: item for item in plan.wiggle_room}
     rows = []
     for demand_item in plan.demand:
         produced_mass = produced_by_width.get(demand_item.width, 0.0)
         unmet_mass = unmet_by_width.get(demand_item.width, 0.0)
         over_mass = max(0.0, produced_mass - demand_item.mass_tons)
+        wiggle = wiggle_by_width[demand_item.width]
+        waste_over_upper_mass = max(0.0, produced_mass - wiggle.free_upper_mass_tons)
         completion_percent = (
             0.0
             if demand_item.mass_tons == 0
@@ -954,9 +1069,14 @@ def _build_production_summary(plan: CuttingPlan) -> pd.DataFrame:
             {
                 "width": demand_item.width,
                 "required_tons": round(demand_item.mass_tons, 3),
+                "minimum_allowed_tons": round(wiggle.minimum_mass_tons, 3),
+                "free_upper_tons": round(wiggle.free_upper_mass_tons, 3),
                 "produced_tons": round(produced_mass, 3),
                 "unmet_tons": round(unmet_mass, 3),
                 "over_tons": round(over_mass, 3),
+                "waste_over_upper_tons": round(waste_over_upper_mass, 3),
+                "lower_bound_percent": round(wiggle.lower_percent, 3),
+                "upper_bound_percent": round(wiggle.upper_percent, 3),
                 "completion_percent": round(completion_percent, 3),
             }
         )
@@ -978,6 +1098,11 @@ def _build_plan_workbook(plan: CuttingPlan) -> bytes:
         pd.DataFrame([item.__dict__ for item in plan.demand]).to_excel(
             writer,
             sheet_name="demand",
+            index=False,
+        )
+        pd.DataFrame([item.__dict__ for item in plan.wiggle_room]).to_excel(
+            writer,
+            sheet_name="wiggle_room",
             index=False,
         )
         pd.DataFrame(
@@ -1007,9 +1132,12 @@ def _build_plan_metrics(plan: CuttingPlan) -> pd.DataFrame:
             {"metric": "solver_backend_label", "value": _format_solver_backend(plan.solver_backend)},
             {"metric": "waste_objective", "value": plan.waste_objective},
             {"metric": "waste_objective_label", "value": _objective_waste_label(plan)},
+            {"metric": "uses_wiggle_room", "value": _plan_uses_wiggle_room(plan)},
             {"metric": "demand_items", "value": len(plan.demand)},
             {"metric": "required_mass_tons", "value": round(plan.total_required_mass_tons, 3)},
             {"metric": "source_mass_used_tons", "value": round(plan.total_source_mass_tons, 3)},
+            {"metric": "unused_edge_waste_tons", "value": round(plan.total_waste_mass_tons, 3)},
+            {"metric": "unused_edge_waste_percent", "value": round(plan.total_waste_percent, 3)},
             {"metric": "unused_width_waste_tons", "value": round(plan.total_waste_mass_tons, 3)},
             {"metric": "unused_width_waste_percent", "value": round(plan.total_waste_percent, 3)},
             {
@@ -1101,6 +1229,8 @@ def _scaled_mass_value(value: float | None) -> float | None:
 
 
 def _objective_waste_label(plan: CuttingPlan) -> str:
+    if plan.waste_objective == WIGGLE_ROOM_LOSS_OBJECTIVE:
+        return "Wiggle-room loss"
     if plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
         return "Mass over required"
 
@@ -1108,17 +1238,21 @@ def _objective_waste_label(plan: CuttingPlan) -> str:
 
 
 def _objective_waste_mass(plan: CuttingPlan) -> float:
-    if plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+    if plan.waste_objective in {OVER_REQUIRED_WASTE_OBJECTIVE, WIGGLE_ROOM_LOSS_OBJECTIVE}:
         return plan.total_over_required_waste_mass_tons
 
     return plan.total_waste_mass_tons
 
 
 def _objective_waste_percent(plan: CuttingPlan) -> float:
-    if plan.waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+    if plan.waste_objective in {OVER_REQUIRED_WASTE_OBJECTIVE, WIGGLE_ROOM_LOSS_OBJECTIVE}:
         return plan.total_over_required_waste_percent
 
     return plan.total_waste_percent
+
+
+def _plan_uses_wiggle_room(plan: CuttingPlan) -> bool:
+    return plan.uses_wiggle_room
 
 
 def _optional_round(value: float | None) -> float | None:

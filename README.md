@@ -37,6 +37,8 @@ Results include the solver's best objective bound when available, the current ob
 If no demand-satisfying plan exists, the app automatically solves a closest-possible plan that minimizes unmet demand first, then the active waste objective. Closest-possible plans are marked with unmet demand in the result metrics.
 The "Adhere to order" checkbox is checked by default. When enabled, meeting demand remains the priority, while excess for each cut width is limited to the overage from the final cut needed to meet that demand.
 
+The "Use wiggle-room" checkbox lets each demand width define separate tolerance percentages. The lower percentage is a hard minimum production bound, so closest-possible fallback is not allowed to go below it. The upper percentage defines the free overproduction threshold; any produced mass above that threshold is counted as waste in the mass-over-required objective. Defaults are 0% under and 20% over.
+
 Pattern waste always uses the unused-width definition.
 
 `OPTIMAL` means the selected solver proved the best solution within the configured search. `FEASIBLE` means it found a valid plan but did not prove optimality before the selected feasible search time limit.

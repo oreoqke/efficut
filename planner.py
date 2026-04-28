@@ -16,9 +16,16 @@ MASS_TO_WASTE_OBJECTIVE_SCALE = WASTE_OBJECTIVE_SCALE // MASS_SCALE
 DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS = 30.0
 SOLVER_NUM_SEARCH_WORKERS = 32
 INTERMEDIATE_SOLUTION_INTERVAL_SECONDS = 10.0
+DEFAULT_WIGGLE_LOWER_PERCENT = 0.0
+DEFAULT_WIGGLE_UPPER_PERCENT = 20.0
 UNUSED_WIDTH_WASTE_OBJECTIVE = "unused_width"
 OVER_REQUIRED_WASTE_OBJECTIVE = "over_required_mass"
-WASTE_OBJECTIVES = {UNUSED_WIDTH_WASTE_OBJECTIVE, OVER_REQUIRED_WASTE_OBJECTIVE}
+WIGGLE_ROOM_LOSS_OBJECTIVE = "wiggle_room_loss"
+WASTE_OBJECTIVES = {
+    UNUSED_WIDTH_WASTE_OBJECTIVE,
+    OVER_REQUIRED_WASTE_OBJECTIVE,
+    WIGGLE_ROOM_LOSS_OBJECTIVE,
+}
 CP_SAT_BACKEND = "cp_sat"
 MILP_CPU_BACKEND = "milp_cpu"
 MILP_GPU_BACKEND = "milp_gpu"
@@ -63,9 +70,20 @@ class UnmetDemand:
 
 
 @dataclass(frozen=True)
+class DemandWiggleRoom:
+    width: float
+    lower_percent: float
+    upper_percent: float
+    minimum_mass_tons: float
+    free_upper_mass_tons: float
+
+
+@dataclass(frozen=True)
 class CuttingPlan:
     solver_backend: str
     waste_objective: str
+    uses_wiggle_room: bool
+    wiggle_room: list[DemandWiggleRoom]
     demand: list[DemandItem]
     available_rolls: list[AvailableRoll]
     rolls: list[RollPlan]
@@ -113,6 +131,60 @@ def mass_from_roll(roll: AvailableRoll, strip: DemandItem) -> float:
     return roll.mass_tons * strip.width / roll.width
 
 
+def _build_demand_wiggle_room(
+    demand: list[DemandItem],
+    use_wiggle_room: bool,
+    wiggle_room_rows: list[dict[str, Any]],
+) -> list[DemandWiggleRoom]:
+    override_by_width: dict[float, tuple[float, float]] = {}
+    if use_wiggle_room:
+        demand_widths = {item.width for item in demand}
+        for index, row in enumerate(wiggle_room_rows, start=1):
+            if _is_blank(row.get("width")):
+                continue
+
+            width = _required_positive_float(row.get("width"), f"wiggle row {index} width")
+            if width not in demand_widths:
+                raise ValueError(f"wiggle row {index} width does not match a demand width")
+
+            lower_percent = _optional_percent(
+                row.get("lower_percent"),
+                DEFAULT_WIGGLE_LOWER_PERCENT,
+                f"wiggle row {index} lower percent",
+                maximum=100.0,
+            )
+            upper_percent = _optional_percent(
+                row.get("upper_percent"),
+                DEFAULT_WIGGLE_UPPER_PERCENT,
+                f"wiggle row {index} upper percent",
+            )
+            override_by_width[width] = (lower_percent, upper_percent)
+
+    result = []
+    for demand_item in demand:
+        if use_wiggle_room:
+            lower_percent, upper_percent = override_by_width.get(
+                demand_item.width,
+                (DEFAULT_WIGGLE_LOWER_PERCENT, DEFAULT_WIGGLE_UPPER_PERCENT),
+            )
+        else:
+            lower_percent, upper_percent = 0.0, 0.0
+
+        minimum_mass_tons = demand_item.mass_tons * max(0.0, 1.0 - lower_percent / 100.0)
+        free_upper_mass_tons = demand_item.mass_tons * (1.0 + upper_percent / 100.0)
+        result.append(
+            DemandWiggleRoom(
+                width=demand_item.width,
+                lower_percent=lower_percent,
+                upper_percent=upper_percent,
+                minimum_mass_tons=minimum_mass_tons,
+                free_upper_mass_tons=free_upper_mass_tons,
+            )
+        )
+
+    return result
+
+
 def compute_plan(
     demand_rows: list[dict[str, Any]],
     available_roll_rows: list[dict[str, Any]],
@@ -121,6 +193,8 @@ def compute_plan(
     adhere_to_order: bool = True,
     waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
     solver_backend: str = CP_SAT_BACKEND,
+    use_wiggle_room: bool = False,
+    wiggle_room_rows: list[dict[str, Any]] | None = None,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
@@ -144,30 +218,47 @@ def compute_plan(
     if not available_rolls:
         raise ValueError("At least one available roll row is required")
 
+    demand_wiggle_room = _build_demand_wiggle_room(
+        demand=demand,
+        use_wiggle_room=use_wiggle_room,
+        wiggle_room_rows=wiggle_room_rows or [],
+    )
+    effective_waste_objective = (
+        WIGGLE_ROOM_LOSS_OBJECTIVE
+        if use_wiggle_room
+        else waste_objective
+    )
+
     try:
         return _solve_with_backend(
             demand,
             available_rolls,
+            demand_wiggle_room=demand_wiggle_room,
+            uses_wiggle_room=use_wiggle_room,
             solver_backend=solver_backend,
             require_optimal=require_optimal,
             time_limit_seconds=None if require_optimal else time_limit_seconds,
             adhere_to_order=adhere_to_order,
-            waste_objective=waste_objective,
+            waste_objective=effective_waste_objective,
             stop_event=stop_event,
             progress_callback=progress_callback,
         )
     except ValueError as exc:
         if not str(exc).startswith(("No feasible cutting plan found", "No available roll can")):
             raise
+        if use_wiggle_room:
+            raise
 
     return _solve_with_backend(
         demand,
         available_rolls,
+        demand_wiggle_room=demand_wiggle_room,
+        uses_wiggle_room=use_wiggle_room,
         solver_backend=solver_backend,
         require_optimal=require_optimal,
         time_limit_seconds=None if require_optimal else time_limit_seconds,
         adhere_to_order=adhere_to_order,
-        waste_objective=waste_objective,
+        waste_objective=effective_waste_objective,
         stop_event=stop_event,
         progress_callback=progress_callback,
         allow_unmet_demand=True,
@@ -177,6 +268,8 @@ def compute_plan(
 def _solve_with_backend(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    demand_wiggle_room: list[DemandWiggleRoom],
+    uses_wiggle_room: bool,
     solver_backend: str,
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
@@ -190,6 +283,8 @@ def _solve_with_backend(
         return _solve_with_ortools(
             demand,
             available_rolls,
+            demand_wiggle_room=demand_wiggle_room,
+            uses_wiggle_room=uses_wiggle_room,
             require_optimal=require_optimal,
             time_limit_seconds=time_limit_seconds,
             adhere_to_order=adhere_to_order,
@@ -202,6 +297,8 @@ def _solve_with_backend(
         return _solve_with_milp_cpu(
             demand,
             available_rolls,
+            demand_wiggle_room=demand_wiggle_room,
+            uses_wiggle_room=uses_wiggle_room,
             require_optimal=require_optimal,
             time_limit_seconds=time_limit_seconds,
             adhere_to_order=adhere_to_order,
@@ -213,6 +310,8 @@ def _solve_with_backend(
         return _solve_with_milp_gpu(
             demand,
             available_rolls,
+            demand_wiggle_room=demand_wiggle_room,
+            uses_wiggle_room=uses_wiggle_room,
             require_optimal=require_optimal,
             time_limit_seconds=time_limit_seconds,
             adhere_to_order=adhere_to_order,
@@ -227,6 +326,8 @@ def _solve_with_backend(
 def _solve_with_ortools(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    demand_wiggle_room: list[DemandWiggleRoom],
+    uses_wiggle_room: bool,
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
@@ -245,6 +346,14 @@ def _solve_with_ortools(
     model = cp_model.CpModel()
     width_values = [_scale(item.width, WIDTH_SCALE) for item in demand]
     demand_mass_values = [_scale(item.mass_tons, MASS_SCALE) for item in demand]
+    demand_minimum_mass_values = [
+        _scale_minimum_mass(bound.minimum_mass_tons)
+        for bound in demand_wiggle_room
+    ]
+    demand_free_upper_mass_values = [
+        _scale_free_upper_mass(bound.free_upper_mass_tons)
+        for bound in demand_wiggle_room
+    ]
     roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
     roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
     roll_density_values = [
@@ -262,7 +371,7 @@ def _solve_with_ortools(
     ]
 
     max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
-    if sum(max_slots) == 0 and not allow_unmet_demand:
+    if sum(max_slots) == 0 and any(value > 0 for value in demand_minimum_mass_values):
         raise ValueError("No available roll can produce any demanded width")
 
     used_hint, cut_hint = _build_greedy_hint(
@@ -278,6 +387,7 @@ def _solve_with_ortools(
     produced_mass_terms = []
     unused_width_waste_terms = []
     unmet_vars = {}
+    produced_mass_by_demand = []
 
     for roll_index, roll in enumerate(available_rolls):
         type_used_vars = []
@@ -328,6 +438,9 @@ def _solve_with_ortools(
             for (roll_index, _, cut_demand_index), cuts in cut_vars.items()
             if cut_demand_index == demand_index
         )
+        produced_mass_by_demand.append(produced_mass)
+        minimum_mass = demand_minimum_mass_values[demand_index]
+        free_upper_mass = demand_free_upper_mass_values[demand_index]
         if allow_unmet_demand:
             unmet = model.NewIntVar(0, required_mass, f"unmet_d{demand_index}")
             unmet_vars[demand_index] = unmet
@@ -340,10 +453,10 @@ def _solve_with_ortools(
                     demand_index,
                 )
                 if max_selected_cut_mass is not None:
-                    model.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
+                    model.Add(produced_mass <= free_upper_mass + max_selected_cut_mass - 1)
             model.AddHint(unmet, required_mass)
         else:
-            model.Add(produced_mass >= required_mass)
+            model.Add(produced_mass >= minimum_mass)
             if adhere_to_order:
                 max_selected_cut_mass = _max_selected_cut_mass(
                     model,
@@ -352,7 +465,7 @@ def _solve_with_ortools(
                     demand_index,
                 )
                 if max_selected_cut_mass is not None:
-                    model.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
+                    model.Add(produced_mass <= free_upper_mass + max_selected_cut_mass - 1)
 
     total_source_mass = sum(source_mass_terms)
     total_unused_width_waste = sum(unused_width_waste_terms)
@@ -365,14 +478,23 @@ def _solve_with_ortools(
         for roll_index, slots in enumerate(max_slots)
     )
     objective_waste = total_unused_width_waste
-    if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
-        over_required_mass = model.NewIntVar(
-            0,
-            max_source_mass,
-            "over_required_mass",
+    if _counts_over_upper_as_loss(waste_objective):
+        over_upper_terms = []
+        for demand_index, produced_mass in enumerate(produced_mass_by_demand):
+            over_upper_mass = model.NewIntVar(
+                0,
+                max_source_mass,
+                f"over_free_upper_mass_d{demand_index}",
+            )
+            model.Add(
+                over_upper_mass
+                >= produced_mass - demand_free_upper_mass_values[demand_index]
+            )
+            over_upper_terms.append(over_upper_mass)
+        objective_waste = (
+            total_unused_width_waste
+            + sum(over_upper_terms) * MASS_TO_WASTE_OBJECTIVE_SCALE
         )
-        model.Add(over_required_mass >= total_source_mass - sum(demand_mass_values))
-        objective_waste = over_required_mass * MASS_TO_WASTE_OBJECTIVE_SCALE
 
     if allow_unmet_demand:
         max_over_required_waste = max_source_mass * MASS_TO_WASTE_OBJECTIVE_SCALE
@@ -398,6 +520,8 @@ def _solve_with_ortools(
             progress_callback=progress_callback,
             unmet_vars=unmet_vars,
             allow_unmet_demand=allow_unmet_demand,
+            demand_wiggle_room=demand_wiggle_room,
+            uses_wiggle_room=uses_wiggle_room,
             waste_objective=waste_objective,
         )
 
@@ -446,6 +570,8 @@ def _solve_with_ortools(
         solver_status=_solver_status_name(status_name, allow_unmet_demand),
         use_solver_objective_bounds=not allow_unmet_demand,
         solver_backend=CP_SAT_BACKEND,
+        uses_wiggle_room=uses_wiggle_room,
+        demand_wiggle_room=demand_wiggle_room,
         waste_objective=waste_objective,
     )
 
@@ -453,6 +579,8 @@ def _solve_with_ortools(
 def _solve_with_milp_cpu(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    demand_wiggle_room: list[DemandWiggleRoom],
+    uses_wiggle_room: bool,
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
@@ -463,6 +591,7 @@ def _solve_with_milp_cpu(
     model = _build_milp_model(
         demand=demand,
         available_rolls=available_rolls,
+        demand_wiggle_room=demand_wiggle_room,
         adhere_to_order=adhere_to_order,
         waste_objective=waste_objective,
         allow_unmet_demand=allow_unmet_demand,
@@ -530,6 +659,8 @@ def _solve_with_milp_cpu(
         unmet_vars=model.unmet_vars,
         solver_status=_solver_status_name(status_name, allow_unmet_demand),
         solver_backend=f"{MILP_CPU_BACKEND}:{model.solver_name}",
+        uses_wiggle_room=uses_wiggle_room,
+        demand_wiggle_room=demand_wiggle_room,
         waste_objective=waste_objective,
     )
 
@@ -537,6 +668,8 @@ def _solve_with_milp_cpu(
 def _solve_with_milp_gpu(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    demand_wiggle_room: list[DemandWiggleRoom],
+    uses_wiggle_room: bool,
     require_optimal: bool = False,
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
@@ -559,6 +692,7 @@ def _solve_with_milp_gpu(
     model = _build_milp_model(
         demand=demand,
         available_rolls=available_rolls,
+        demand_wiggle_room=demand_wiggle_room,
         adhere_to_order=adhere_to_order,
         waste_objective=waste_objective,
         allow_unmet_demand=allow_unmet_demand,
@@ -603,6 +737,8 @@ def _solve_with_milp_gpu(
         unmet_vars=model.unmet_vars,
         solver_status=_solver_status_name(status_name, allow_unmet_demand),
         solver_backend=MILP_GPU_BACKEND,
+        uses_wiggle_room=uses_wiggle_room,
+        demand_wiggle_room=demand_wiggle_room,
         waste_objective=waste_objective,
     )
 
@@ -610,6 +746,7 @@ def _solve_with_milp_gpu(
 def _build_milp_model(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    demand_wiggle_room: list[DemandWiggleRoom],
     adhere_to_order: bool,
     waste_objective: str,
     allow_unmet_demand: bool,
@@ -624,6 +761,14 @@ def _build_milp_model(
     solver, solver_name = _create_mip_solver(pywraplp)
     width_values = [_scale(item.width, WIDTH_SCALE) for item in demand]
     demand_mass_values = [_scale(item.mass_tons, MASS_SCALE) for item in demand]
+    demand_minimum_mass_values = [
+        _scale_minimum_mass(bound.minimum_mass_tons)
+        for bound in demand_wiggle_room
+    ]
+    demand_free_upper_mass_values = [
+        _scale_free_upper_mass(bound.free_upper_mass_tons)
+        for bound in demand_wiggle_room
+    ]
     roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
     roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
     roll_density_values = [
@@ -640,7 +785,7 @@ def _build_milp_model(
         for roll in available_rolls
     ]
     max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
-    if sum(max_slots) == 0 and not allow_unmet_demand:
+    if sum(max_slots) == 0 and any(value > 0 for value in demand_minimum_mass_values):
         raise ValueError("No available roll can produce any demanded width")
 
     cut_vars: dict[tuple[int, int, int], Any] = {}
@@ -650,6 +795,7 @@ def _build_milp_model(
     source_mass_terms: list[tuple[int, Any]] = []
     objective_terms: dict[Any, float] = defaultdict(float)
     variable_names: dict[Any, str] = {}
+    produced_mass_by_demand = []
 
     def register(variable: Any) -> Any:
         variable_names[variable] = variable.name()
@@ -708,7 +854,8 @@ def _build_milp_model(
             unmet_vars[demand_index] = unmet
             solver.Add(produced_mass + unmet >= required_mass)
         else:
-            solver.Add(produced_mass >= required_mass)
+            solver.Add(produced_mass >= demand_minimum_mass_values[demand_index])
+        produced_mass_by_demand.append(produced_mass)
 
         if adhere_to_order:
             max_selected_cut_mass = _add_milp_max_selected_cut_mass(
@@ -719,7 +866,12 @@ def _build_milp_model(
                 register=register,
             )
             if max_selected_cut_mass is not None:
-                solver.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
+                solver.Add(
+                    produced_mass
+                    <= demand_free_upper_mass_values[demand_index]
+                    + max_selected_cut_mass
+                    - 1
+                )
 
     max_source_mass = sum(
         roll_mass_values[roll_index] * slots
@@ -729,14 +881,31 @@ def _build_milp_model(
         roll_density_values[roll_index] * roll_width_values[roll_index] * slots
         for roll_index, slots in enumerate(max_slots)
     )
-    if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
-        over_required_mass = register(
-            solver.IntVar(0, max_source_mass, "over_required_mass")
-        )
-        total_source_mass = solver.Sum(coefficient * variable for coefficient, variable in source_mass_terms)
-        solver.Add(over_required_mass >= total_source_mass - sum(demand_mass_values))
+    if _counts_over_upper_as_loss(waste_objective):
         objective_terms.clear()
-        objective_terms[over_required_mass] = MASS_TO_WASTE_OBJECTIVE_SCALE
+        for roll_index, slots in enumerate(max_slots):
+            for slot_index in range(slots):
+                used = next(
+                    used_var
+                    for used_roll, used_slot, used_var in used_vars
+                    if used_roll == roll_index and used_slot == slot_index
+                )
+                objective_terms[used] += (
+                    roll_density_values[roll_index] * roll_width_values[roll_index]
+                )
+        for (roll_index, _, demand_index), cuts in cut_vars.items():
+            objective_terms[cuts] -= (
+                roll_density_values[roll_index] * width_values[demand_index]
+            )
+        for demand_index, produced_mass in enumerate(produced_mass_by_demand):
+            over_upper_mass = register(
+                solver.IntVar(0, max_source_mass, f"over_free_upper_mass_d{demand_index}")
+            )
+            solver.Add(
+                over_upper_mass
+                >= produced_mass - demand_free_upper_mass_values[demand_index]
+            )
+            objective_terms[over_upper_mass] += MASS_TO_WASTE_OBJECTIVE_SCALE
 
     if allow_unmet_demand:
         max_over_required_waste = max_source_mass * MASS_TO_WASTE_OBJECTIVE_SCALE
@@ -815,6 +984,8 @@ def _make_intermediate_solution_callback(
     progress_callback: Callable[[CuttingPlan], None],
     unmet_vars: dict[int, Any],
     allow_unmet_demand: bool,
+    demand_wiggle_room: list[DemandWiggleRoom],
+    uses_wiggle_room: bool,
     waste_objective: str,
 ) -> Any:
     from ortools.sat.python import cp_model
@@ -844,6 +1015,8 @@ def _make_intermediate_solution_callback(
                 ),
                 use_solver_objective_bounds=not allow_unmet_demand,
                 solver_backend=CP_SAT_BACKEND,
+                uses_wiggle_room=uses_wiggle_room,
+                demand_wiggle_room=demand_wiggle_room,
                 waste_objective=waste_objective,
             )
             progress_callback(plan)
@@ -862,6 +1035,8 @@ def _build_cutting_plan(
     solver_status: str,
     use_solver_objective_bounds: bool,
     solver_backend: str,
+    uses_wiggle_room: bool,
+    demand_wiggle_room: list[DemandWiggleRoom],
     waste_objective: str,
 ) -> CuttingPlan:
     return _build_cutting_plan_from_values(
@@ -884,6 +1059,8 @@ def _build_cutting_plan(
         unmet_vars=unmet_vars,
         solver_status=solver_status,
         solver_backend=solver_backend,
+        uses_wiggle_room=uses_wiggle_room,
+        demand_wiggle_room=demand_wiggle_room,
         waste_objective=waste_objective,
     )
 
@@ -900,6 +1077,8 @@ def _build_cutting_plan_from_values(
     unmet_vars: dict[int, Any],
     solver_status: str,
     solver_backend: str,
+    uses_wiggle_room: bool,
+    demand_wiggle_room: list[DemandWiggleRoom],
     waste_objective: str,
 ) -> CuttingPlan:
     roll_plans = _extract_roll_plans(
@@ -913,7 +1092,16 @@ def _build_cutting_plan_from_values(
     required_mass = sum(item.mass_tons for item in demand)
     source_mass = sum(plan.source_mass_tons * plan.quantity for plan in roll_plans)
     unused_width_waste_mass = sum(plan.waste_mass_tons * plan.quantity for plan in roll_plans)
-    over_required_waste_mass = max(0.0, source_mass - required_mass)
+    produced_mass_by_width: dict[float, float] = defaultdict(float)
+    for roll in roll_plans:
+        for cut in roll.cuts:
+            produced_mass_by_width[cut.width] += cut.mass_tons * roll.quantity
+
+    over_free_upper_mass = sum(
+        max(0.0, produced_mass_by_width.get(bound.width, 0.0) - bound.free_upper_mass_tons)
+        for bound in demand_wiggle_room
+    )
+    over_required_waste_mass = unused_width_waste_mass + over_free_upper_mass
     unmet_demand = [
         UnmetDemand(width=demand[index].width, mass_tons=_solution_int(value_lookup(variable)) / MASS_SCALE)
         for index, variable in unmet_vars.items()
@@ -922,7 +1110,7 @@ def _build_cutting_plan_from_values(
     unmet_demand_mass = sum(item.mass_tons for item in unmet_demand)
     actual_objective_waste_mass = (
         over_required_waste_mass
-        if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE
+        if _counts_over_upper_as_loss(waste_objective)
         else unused_width_waste_mass
     )
     if objective_value is None:
@@ -950,6 +1138,8 @@ def _build_cutting_plan_from_values(
     return CuttingPlan(
         solver_backend=solver_backend,
         waste_objective=waste_objective,
+        uses_wiggle_room=uses_wiggle_room,
+        wiggle_room=demand_wiggle_room,
         demand=demand,
         available_rolls=available_rolls,
         rolls=roll_plans,
@@ -985,6 +1175,13 @@ def _solver_status_name(status_name: str, allow_unmet_demand: bool) -> str:
         return status_name
 
     return f"{status_name} (no solution with 0 waste)"
+
+
+def _counts_over_upper_as_loss(waste_objective: str) -> bool:
+    return waste_objective in {
+        OVER_REQUIRED_WASTE_OBJECTIVE,
+        WIGGLE_ROOM_LOSS_OBJECTIVE,
+    }
 
 
 def _max_selected_cut_mass(
@@ -1308,6 +1505,14 @@ def _scale(value: float, scale: int) -> int:
     return int(round(value * scale))
 
 
+def _scale_minimum_mass(value: float) -> int:
+    return max(0, int(ceil(value * MASS_SCALE - 1e-9)))
+
+
+def _scale_free_upper_mass(value: float) -> int:
+    return max(0, int(floor(value * MASS_SCALE + 1e-9)))
+
+
 def _parse_demand(rows: list[dict[str, Any]]) -> list[DemandItem]:
     parsed: list[DemandItem] = []
     for index, row in enumerate(rows, start=1):
@@ -1369,6 +1574,27 @@ def _required_nonnegative_int(value: Any, field_name: str) -> int:
 
     if parsed < 0:
         raise ValueError(f"{field_name} must be zero or greater")
+    return parsed
+
+
+def _optional_percent(
+    value: Any,
+    default: float,
+    field_name: str,
+    maximum: float | None = None,
+) -> float:
+    if _is_blank(value):
+        return default
+
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a number") from exc
+
+    if parsed < 0:
+        raise ValueError(f"{field_name} must be zero or greater")
+    if maximum is not None and parsed > maximum:
+        raise ValueError(f"{field_name} must be {maximum:g} or less")
     return parsed
 
 
