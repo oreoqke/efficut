@@ -9,33 +9,37 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-`planner.py` parses and validates input rows, then uses Google OR-Tools CP-SAT to choose source rolls and slit patterns that minimize source-roll mass used while satisfying demanded mass.
+`planner.py` parses and validates input rows, then uses the selected optimization backend to choose source rolls and slit patterns while satisfying demanded mass.
 
 The model treats each source roll as having uniform mass across its width. For example, cutting a 24-wide strip from a 60-wide, 10-ton roll produces `10 * 24 / 60 = 4` tons of that strip.
 
-The primary objective is to minimize unused-width waste.
-
-The CP-SAT solver is configured to use 32 search workers.
-
-While the solver is running, the app shows elapsed solve time and an interrupt button.
-When OR-Tools finds feasible incumbents during a longer run, the latest intermediate plan is refreshed at most every 10 seconds.
-When "Find proven optimal solution" is checked, the solver runs without a time limit until it proves optimality or is interrupted.
-When it is unchecked, the app returns the best feasible plan found within the selected feasible search time limit.
-Results include OR-Tools' best objective bound, the current objective gap, and a lower bound for unused-width waste to show how much the plan might still improve.
-If no demand-satisfying plan exists, the app automatically solves a closest-possible plan that minimizes unmet demand first, then unused-width waste. Closest-possible plans are marked with unmet demand in the result metrics.
-The "Adhere to order" checkbox is checked by default. When enabled, meeting demand remains the priority, while excess for each cut width is limited to the overage from the final cut needed to meet that demand.
-
-By default, reported waste is unused-width waste only. Extra mass produced for a demanded width is not counted as waste in this view.
-
-The app also has a checkbox to report total waste as all mass over required demand:
+The default objective is to minimize unused-width waste. If "Count all mass over required demand as total waste" is checked, the objective switches to minimizing:
 
 ```text
 source mass used - required demand mass
 ```
 
+## Solver Backends
+
+The app supports three solver backends:
+
+- `CP-SAT (current)`: Google OR-Tools CP-SAT, configured to use 32 search workers.
+- `MILP CPU (SCIP/CBC)`: OR-Tools linear solver using SCIP when available, otherwise CBC.
+- `MILP GPU (NVIDIA cuOpt)`: optional GPU-accelerated MILP path using NVIDIA cuOpt.
+
+The GPU backend requires a supported NVIDIA GPU, CUDA/NVIDIA driver stack, and the `cuopt` Python package. NVIDIA's current cuOpt docs list Python support for LP/QP/MILP and show pip packages such as `cuopt-cu12` or `cuopt-cu13` via NVIDIA's package index. Install the matching package for your CUDA version before selecting the GPU backend.
+
+While the solver is running, the app shows elapsed solve time and an interrupt button.
+When CP-SAT finds feasible incumbents during a longer run, the latest intermediate plan is refreshed at most every 10 seconds.
+When "Find proven optimal solution" is checked, the selected solver runs without a time limit until it proves optimality or is interrupted.
+When it is unchecked, the app returns the best feasible plan found within the selected feasible search time limit.
+Results include the solver's best objective bound when available, the current objective gap, and a lower bound for the active waste objective to show how much the plan might still improve.
+If no demand-satisfying plan exists, the app automatically solves a closest-possible plan that minimizes unmet demand first, then the active waste objective. Closest-possible plans are marked with unmet demand in the result metrics.
+The "Adhere to order" checkbox is checked by default. When enabled, meeting demand remains the priority, while excess for each cut width is limited to the overage from the final cut needed to meet that demand.
+
 Pattern waste always uses the unused-width definition.
 
-`OPTIMAL` means OR-Tools proved the best solution within the configured search. `FEASIBLE` means it found a valid plan but did not prove optimality before the selected feasible search time limit.
+`OPTIMAL` means the selected solver proved the best solution within the configured search. `FEASIBLE` means it found a valid plan but did not prove optimality before the selected feasible search time limit.
 
 ## Upload Format
 

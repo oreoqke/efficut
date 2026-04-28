@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from math import ceil, floor, isfinite, isnan
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Event, Thread
 from typing import Any, Callable
 
@@ -17,6 +19,10 @@ INTERMEDIATE_SOLUTION_INTERVAL_SECONDS = 10.0
 UNUSED_WIDTH_WASTE_OBJECTIVE = "unused_width"
 OVER_REQUIRED_WASTE_OBJECTIVE = "over_required_mass"
 WASTE_OBJECTIVES = {UNUSED_WIDTH_WASTE_OBJECTIVE, OVER_REQUIRED_WASTE_OBJECTIVE}
+CP_SAT_BACKEND = "cp_sat"
+MILP_CPU_BACKEND = "milp_cpu"
+MILP_GPU_BACKEND = "milp_gpu"
+SOLVER_BACKENDS = {CP_SAT_BACKEND, MILP_CPU_BACKEND, MILP_GPU_BACKEND}
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,7 @@ class UnmetDemand:
 
 @dataclass(frozen=True)
 class CuttingPlan:
+    solver_backend: str
     waste_objective: str
     demand: list[DemandItem]
     available_rolls: list[AvailableRoll]
@@ -82,6 +89,17 @@ class CuttingPlan:
     best_bound_unused_width_waste_percent: float | None
 
 
+@dataclass
+class MilpModel:
+    solver: Any
+    solver_name: str
+    cut_vars: dict[tuple[int, int, int], Any]
+    used_vars: list[tuple[int, int, Any]]
+    unmet_vars: dict[int, Any]
+    production_values: list[list[int]]
+    variable_names: dict[Any, str]
+
+
 def parse_inputs(
     demand_rows: list[dict[str, Any]],
     available_roll_rows: list[dict[str, Any]],
@@ -102,6 +120,7 @@ def compute_plan(
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
     waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    solver_backend: str = CP_SAT_BACKEND,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
@@ -109,6 +128,11 @@ def compute_plan(
         raise ValueError(
             "Waste objective must be one of: "
             f"{', '.join(sorted(WASTE_OBJECTIVES))}."
+        )
+    if solver_backend not in SOLVER_BACKENDS:
+        raise ValueError(
+            "Solver backend must be one of: "
+            f"{', '.join(sorted(SOLVER_BACKENDS))}."
         )
 
     demand, available_rolls = parse_inputs(demand_rows, available_roll_rows)
@@ -121,9 +145,10 @@ def compute_plan(
         raise ValueError("At least one available roll row is required")
 
     try:
-        return _solve_with_ortools(
+        return _solve_with_backend(
             demand,
             available_rolls,
+            solver_backend=solver_backend,
             require_optimal=require_optimal,
             time_limit_seconds=None if require_optimal else time_limit_seconds,
             adhere_to_order=adhere_to_order,
@@ -135,9 +160,10 @@ def compute_plan(
         if not str(exc).startswith(("No feasible cutting plan found", "No available roll can")):
             raise
 
-    return _solve_with_ortools(
+    return _solve_with_backend(
         demand,
         available_rolls,
+        solver_backend=solver_backend,
         require_optimal=require_optimal,
         time_limit_seconds=None if require_optimal else time_limit_seconds,
         adhere_to_order=adhere_to_order,
@@ -146,6 +172,56 @@ def compute_plan(
         progress_callback=progress_callback,
         allow_unmet_demand=True,
     )
+
+
+def _solve_with_backend(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    solver_backend: str,
+    require_optimal: bool = False,
+    time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    adhere_to_order: bool = True,
+    waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    stop_event: Event | None = None,
+    progress_callback: Callable[[CuttingPlan], None] | None = None,
+    allow_unmet_demand: bool = False,
+) -> CuttingPlan:
+    if solver_backend == CP_SAT_BACKEND:
+        return _solve_with_ortools(
+            demand,
+            available_rolls,
+            require_optimal=require_optimal,
+            time_limit_seconds=time_limit_seconds,
+            adhere_to_order=adhere_to_order,
+            waste_objective=waste_objective,
+            stop_event=stop_event,
+            progress_callback=progress_callback,
+            allow_unmet_demand=allow_unmet_demand,
+        )
+    if solver_backend == MILP_CPU_BACKEND:
+        return _solve_with_milp_cpu(
+            demand,
+            available_rolls,
+            require_optimal=require_optimal,
+            time_limit_seconds=time_limit_seconds,
+            adhere_to_order=adhere_to_order,
+            waste_objective=waste_objective,
+            stop_event=stop_event,
+            allow_unmet_demand=allow_unmet_demand,
+        )
+    if solver_backend == MILP_GPU_BACKEND:
+        return _solve_with_milp_gpu(
+            demand,
+            available_rolls,
+            require_optimal=require_optimal,
+            time_limit_seconds=time_limit_seconds,
+            adhere_to_order=adhere_to_order,
+            waste_objective=waste_objective,
+            stop_event=stop_event,
+            allow_unmet_demand=allow_unmet_demand,
+        )
+
+    raise ValueError(f"Unsupported solver backend: {solver_backend}")
 
 
 def _solve_with_ortools(
@@ -369,8 +445,365 @@ def _solve_with_ortools(
         unmet_vars=unmet_vars,
         solver_status=_solver_status_name(status_name, allow_unmet_demand),
         use_solver_objective_bounds=not allow_unmet_demand,
+        solver_backend=CP_SAT_BACKEND,
         waste_objective=waste_objective,
     )
+
+
+def _solve_with_milp_cpu(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    require_optimal: bool = False,
+    time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    adhere_to_order: bool = True,
+    waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    stop_event: Event | None = None,
+    allow_unmet_demand: bool = False,
+) -> CuttingPlan:
+    model = _build_milp_model(
+        demand=demand,
+        available_rolls=available_rolls,
+        adhere_to_order=adhere_to_order,
+        waste_objective=waste_objective,
+        allow_unmet_demand=allow_unmet_demand,
+    )
+    solver = model.solver
+    if time_limit_seconds is not None:
+        if time_limit_seconds <= 0:
+            raise ValueError("Solver time limit must be greater than zero.")
+        solver.SetTimeLimit(int(time_limit_seconds * 1000))
+    if hasattr(solver, "SetNumThreads"):
+        solver.SetNumThreads(SOLVER_NUM_SEARCH_WORKERS)
+
+    stop_monitor_done = Event()
+    stop_monitor = None
+    if stop_event is not None:
+        if stop_event.is_set():
+            raise RuntimeError("Solver run was interrupted.")
+
+        def stop_solver_when_requested() -> None:
+            while not stop_monitor_done.wait(0.1):
+                if stop_event.is_set():
+                    interrupt = getattr(solver, "InterruptSolve", None)
+                    if interrupt is not None:
+                        interrupt()
+                    return
+
+        stop_monitor = Thread(target=stop_solver_when_requested, daemon=True)
+        stop_monitor.start()
+
+    try:
+        status = solver.Solve()
+    finally:
+        stop_monitor_done.set()
+        if stop_monitor is not None:
+            stop_monitor.join(timeout=1.0)
+
+    try:
+        from ortools.linear_solver import pywraplp
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "OR-Tools is not installed. Run `pip install -r requirements.txt` and try again."
+        ) from exc
+
+    status_name = _mpsolver_status_name(status, pywraplp)
+    if stop_event is not None and stop_event.is_set():
+        if status in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+            status_name = f"{status_name} (interrupted)"
+        else:
+            raise RuntimeError("Solver run was interrupted.")
+    if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+        raise ValueError(f"No feasible cutting plan found. Solver status: {status_name}")
+    if require_optimal and status != pywraplp.Solver.OPTIMAL:
+        raise ValueError(f"No proven optimal cutting plan found. Solver status: {status_name}")
+
+    objective = solver.Objective()
+    return _build_cutting_plan_from_values(
+        value_lookup=lambda variable: variable.solution_value(),
+        objective_value=_finite_or_none(objective.Value()),
+        best_objective_bound=_finite_or_none(objective.BestBound()),
+        demand=demand,
+        available_rolls=available_rolls,
+        cut_vars=model.cut_vars,
+        used_vars=model.used_vars,
+        production_values=model.production_values,
+        unmet_vars=model.unmet_vars,
+        solver_status=_solver_status_name(status_name, allow_unmet_demand),
+        solver_backend=f"{MILP_CPU_BACKEND}:{model.solver_name}",
+        waste_objective=waste_objective,
+    )
+
+
+def _solve_with_milp_gpu(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    require_optimal: bool = False,
+    time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    adhere_to_order: bool = True,
+    waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    stop_event: Event | None = None,
+    allow_unmet_demand: bool = False,
+) -> CuttingPlan:
+    try:
+        from cuopt.linear_programming.problem import Problem
+        from cuopt.linear_programming.solver_settings import SolverSettings
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "GPU MILP requires NVIDIA cuOpt. Install cuOpt on a supported NVIDIA GPU "
+            "system, or use the CPU MILP / CP-SAT backend."
+        ) from exc
+
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("Solver run was interrupted.")
+
+    model = _build_milp_model(
+        demand=demand,
+        available_rolls=available_rolls,
+        adhere_to_order=adhere_to_order,
+        waste_objective=waste_objective,
+        allow_unmet_demand=allow_unmet_demand,
+    )
+    with NamedTemporaryFile(suffix=".mps", delete=False) as model_file:
+        model_path = Path(model_file.name)
+
+    try:
+        model_path.write_text(
+            model.solver.ExportModelAsMpsFormat(False, False),
+            encoding="utf-8",
+        )
+        problem = Problem.readMPS(str(model_path))
+    finally:
+        model_path.unlink(missing_ok=True)
+
+    settings = SolverSettings()
+    if time_limit_seconds is not None:
+        if time_limit_seconds <= 0:
+            raise ValueError("Solver time limit must be greater than zero.")
+        settings.set_parameter("time_limit", time_limit_seconds)
+
+    problem.solve(settings)
+    status_name = _cuopt_status_name(problem)
+    if stop_event is not None and stop_event.is_set():
+        status_name = f"{status_name} (interrupted)"
+    if not _cuopt_has_solution(problem, status_name):
+        raise ValueError(f"No feasible cutting plan found. Solver status: {status_name}")
+    if require_optimal and not _cuopt_is_optimal(status_name):
+        raise ValueError(f"No proven optimal cutting plan found. Solver status: {status_name}")
+
+    variable_values = _cuopt_variable_values(problem)
+    return _build_cutting_plan_from_values(
+        value_lookup=lambda variable: variable_values.get(model.variable_names[variable], 0.0),
+        objective_value=_finite_or_none(getattr(problem, "ObjValue", None)),
+        best_objective_bound=_cuopt_best_bound(problem),
+        demand=demand,
+        available_rolls=available_rolls,
+        cut_vars=model.cut_vars,
+        used_vars=model.used_vars,
+        production_values=model.production_values,
+        unmet_vars=model.unmet_vars,
+        solver_status=_solver_status_name(status_name, allow_unmet_demand),
+        solver_backend=MILP_GPU_BACKEND,
+        waste_objective=waste_objective,
+    )
+
+
+def _build_milp_model(
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    adhere_to_order: bool,
+    waste_objective: str,
+    allow_unmet_demand: bool,
+) -> MilpModel:
+    try:
+        from ortools.linear_solver import pywraplp
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "OR-Tools is not installed. Run `pip install -r requirements.txt` and try again."
+        ) from exc
+
+    solver, solver_name = _create_mip_solver(pywraplp)
+    width_values = [_scale(item.width, WIDTH_SCALE) for item in demand]
+    demand_mass_values = [_scale(item.mass_tons, MASS_SCALE) for item in demand]
+    roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
+    roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
+    roll_density_values = [
+        max(1, _scale(roll.mass_tons / roll.width, DENSITY_SCALE))
+        for roll in available_rolls
+    ]
+    production_values = [
+        [
+            max(1, _scale(mass_from_roll(roll, demand_item), MASS_SCALE))
+            if roll.width >= demand_item.width
+            else 0
+            for demand_item in demand
+        ]
+        for roll in available_rolls
+    ]
+    max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
+    if sum(max_slots) == 0 and not allow_unmet_demand:
+        raise ValueError("No available roll can produce any demanded width")
+
+    cut_vars: dict[tuple[int, int, int], Any] = {}
+    cut_used_vars: dict[tuple[int, int, int], Any] = {}
+    used_vars: list[tuple[int, int, Any]] = []
+    unmet_vars: dict[int, Any] = {}
+    source_mass_terms: list[tuple[int, Any]] = []
+    objective_terms: dict[Any, float] = defaultdict(float)
+    variable_names: dict[Any, str] = {}
+
+    def register(variable: Any) -> Any:
+        variable_names[variable] = variable.name()
+        return variable
+
+    for roll_index, roll in enumerate(available_rolls):
+        type_used_vars = []
+        for slot_index in range(max_slots[roll_index]):
+            used = register(solver.BoolVar(f"used_r{roll_index}_s{slot_index}"))
+            type_used_vars.append(used)
+            used_vars.append((roll_index, slot_index, used))
+            source_mass_terms.append((roll_mass_values[roll_index], used))
+            objective_terms[used] += roll_density_values[roll_index] * roll_width_values[roll_index]
+
+            slot_width_terms = []
+            for demand_index, demand_item in enumerate(demand):
+                max_cuts = floor(roll.width / demand_item.width)
+                if max_cuts <= 0:
+                    continue
+
+                cuts = register(
+                    solver.IntVar(
+                        0,
+                        max_cuts,
+                        f"cuts_r{roll_index}_s{slot_index}_d{demand_index}",
+                    )
+                )
+                cut_vars[(roll_index, slot_index, demand_index)] = cuts
+                if adhere_to_order:
+                    cut_used = register(
+                        solver.BoolVar(
+                            f"cut_used_r{roll_index}_s{slot_index}_d{demand_index}"
+                        )
+                    )
+                    cut_used_vars[(roll_index, slot_index, demand_index)] = cut_used
+                    solver.Add(cuts <= max_cuts * cut_used)
+                    solver.Add(cuts >= cut_used)
+
+                slot_width_terms.append(width_values[demand_index] * cuts)
+                objective_terms[cuts] -= roll_density_values[roll_index] * width_values[demand_index]
+
+            slot_load = solver.Sum(slot_width_terms)
+            solver.Add(slot_load <= roll_width_values[roll_index] * used)
+
+        for first, second in zip(type_used_vars, type_used_vars[1:]):
+            solver.Add(first >= second)
+
+    for demand_index, required_mass in enumerate(demand_mass_values):
+        produced_mass = solver.Sum(
+            production_values[roll_index][demand_index] * cuts
+            for (roll_index, _, cut_demand_index), cuts in cut_vars.items()
+            if cut_demand_index == demand_index
+        )
+        if allow_unmet_demand:
+            unmet = register(solver.IntVar(0, required_mass, f"unmet_d{demand_index}"))
+            unmet_vars[demand_index] = unmet
+            solver.Add(produced_mass + unmet >= required_mass)
+        else:
+            solver.Add(produced_mass >= required_mass)
+
+        if adhere_to_order:
+            max_selected_cut_mass = _add_milp_max_selected_cut_mass(
+                solver=solver,
+                production_values=production_values,
+                cut_used_vars=cut_used_vars,
+                demand_index=demand_index,
+                register=register,
+            )
+            if max_selected_cut_mass is not None:
+                solver.Add(produced_mass <= required_mass + max_selected_cut_mass - 1)
+
+    max_source_mass = sum(
+        roll_mass_values[roll_index] * slots
+        for roll_index, slots in enumerate(max_slots)
+    )
+    max_unused_width_waste = sum(
+        roll_density_values[roll_index] * roll_width_values[roll_index] * slots
+        for roll_index, slots in enumerate(max_slots)
+    )
+    if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE:
+        over_required_mass = register(
+            solver.IntVar(0, max_source_mass, "over_required_mass")
+        )
+        total_source_mass = solver.Sum(coefficient * variable for coefficient, variable in source_mass_terms)
+        solver.Add(over_required_mass >= total_source_mass - sum(demand_mass_values))
+        objective_terms.clear()
+        objective_terms[over_required_mass] = MASS_TO_WASTE_OBJECTIVE_SCALE
+
+    if allow_unmet_demand:
+        max_over_required_waste = max_source_mass * MASS_TO_WASTE_OBJECTIVE_SCALE
+        unmet_weight = max(max_unused_width_waste, max_over_required_waste) + 1
+        for unmet in unmet_vars.values():
+            objective_terms[unmet] += unmet_weight
+
+    objective = solver.Objective()
+    for variable, coefficient in objective_terms.items():
+        objective.SetCoefficient(variable, float(coefficient))
+    objective.SetMinimization()
+
+    return MilpModel(
+        solver=solver,
+        solver_name=solver_name,
+        cut_vars=cut_vars,
+        used_vars=used_vars,
+        unmet_vars=unmet_vars,
+        production_values=production_values,
+        variable_names=variable_names,
+    )
+
+
+def _create_mip_solver(pywraplp: Any) -> tuple[Any, str]:
+    for solver_name in ("SCIP", "CBC"):
+        solver = pywraplp.Solver.CreateSolver(solver_name)
+        if solver is not None:
+            return solver, solver_name
+
+    raise RuntimeError("No OR-Tools MILP backend is available. Expected SCIP or CBC.")
+
+
+def _add_milp_max_selected_cut_mass(
+    solver: Any,
+    production_values: list[list[int]],
+    cut_used_vars: dict[tuple[int, int, int], Any],
+    demand_index: int,
+    register: Callable[[Any], Any],
+) -> Any | None:
+    candidates = [
+        (production_values[roll_index][demand_index], cut_used)
+        for (roll_index, _, cut_demand_index), cut_used in cut_used_vars.items()
+        if cut_demand_index == demand_index
+        and production_values[roll_index][demand_index] > 0
+    ]
+    if not candidates:
+        return None
+
+    upper_bound = max(production_value for production_value, _ in candidates)
+    max_selected_mass = register(
+        solver.IntVar(0, upper_bound, f"max_selected_cut_mass_d{demand_index}")
+    )
+    any_selected = register(solver.BoolVar(f"any_cut_selected_d{demand_index}"))
+    selectors = []
+
+    solver.Add(max_selected_mass <= upper_bound * any_selected)
+    solver.Add(any_selected <= solver.Sum(cut_used for _, cut_used in candidates))
+    for index, (production_value, cut_used) in enumerate(candidates):
+        selector = register(solver.BoolVar(f"max_cut_selector_d{demand_index}_{index}"))
+        selectors.append(selector)
+        solver.Add(cut_used <= any_selected)
+        solver.Add(selector <= cut_used)
+        solver.Add(max_selected_mass >= production_value * cut_used)
+        solver.Add(max_selected_mass <= production_value + upper_bound * (1 - selector))
+
+    solver.Add(solver.Sum(selectors) == any_selected)
+    return max_selected_mass
 
 
 def _make_intermediate_solution_callback(
@@ -410,6 +843,7 @@ def _make_intermediate_solution_callback(
                     allow_unmet_demand,
                 ),
                 use_solver_objective_bounds=not allow_unmet_demand,
+                solver_backend=CP_SAT_BACKEND,
                 waste_objective=waste_objective,
             )
             progress_callback(plan)
@@ -427,10 +861,49 @@ def _build_cutting_plan(
     unmet_vars: dict[int, Any],
     solver_status: str,
     use_solver_objective_bounds: bool,
+    solver_backend: str,
+    waste_objective: str,
+) -> CuttingPlan:
+    return _build_cutting_plan_from_values(
+        value_lookup=lambda variable: solver.Value(variable),
+        objective_value=(
+            _solver_float(solver, "ObjectiveValue")
+            if use_solver_objective_bounds
+            else None
+        ),
+        best_objective_bound=(
+            _solver_float(solver, "BestObjectiveBound")
+            if use_solver_objective_bounds
+            else None
+        ),
+        demand=demand,
+        available_rolls=available_rolls,
+        cut_vars=cut_vars,
+        used_vars=used_vars,
+        production_values=production_values,
+        unmet_vars=unmet_vars,
+        solver_status=solver_status,
+        solver_backend=solver_backend,
+        waste_objective=waste_objective,
+    )
+
+
+def _build_cutting_plan_from_values(
+    value_lookup: Callable[[Any], float],
+    objective_value: float | None,
+    best_objective_bound: float | None,
+    demand: list[DemandItem],
+    available_rolls: list[AvailableRoll],
+    cut_vars: dict[tuple[int, int, int], Any],
+    used_vars: list[tuple[int, int, Any]],
+    production_values: list[list[int]],
+    unmet_vars: dict[int, Any],
+    solver_status: str,
+    solver_backend: str,
     waste_objective: str,
 ) -> CuttingPlan:
     roll_plans = _extract_roll_plans(
-        solver=solver,
+        value_lookup=value_lookup,
         demand=demand,
         available_rolls=available_rolls,
         cut_vars=cut_vars,
@@ -442,9 +915,9 @@ def _build_cutting_plan(
     unused_width_waste_mass = sum(plan.waste_mass_tons * plan.quantity for plan in roll_plans)
     over_required_waste_mass = max(0.0, source_mass - required_mass)
     unmet_demand = [
-        UnmetDemand(width=demand[index].width, mass_tons=solver.Value(variable) / MASS_SCALE)
+        UnmetDemand(width=demand[index].width, mass_tons=_solution_int(value_lookup(variable)) / MASS_SCALE)
         for index, variable in unmet_vars.items()
-        if solver.Value(variable) > 0
+        if _solution_int(value_lookup(variable)) > 0
     ]
     unmet_demand_mass = sum(item.mass_tons for item in unmet_demand)
     actual_objective_waste_mass = (
@@ -452,16 +925,8 @@ def _build_cutting_plan(
         if waste_objective == OVER_REQUIRED_WASTE_OBJECTIVE
         else unused_width_waste_mass
     )
-    objective_value = (
-        _solver_float(solver, "ObjectiveValue")
-        if use_solver_objective_bounds
-        else actual_objective_waste_mass * WASTE_OBJECTIVE_SCALE
-    )
-    best_objective_bound = (
-        _solver_float(solver, "BestObjectiveBound")
-        if use_solver_objective_bounds
-        else None
-    )
+    if objective_value is None:
+        objective_value = actual_objective_waste_mass * WASTE_OBJECTIVE_SCALE
     objective_gap_percent = _objective_gap_percent(objective_value, best_objective_bound)
     best_bound_objective_waste_mass = _scaled_mass_tons(
         best_objective_bound,
@@ -483,6 +948,7 @@ def _build_cutting_plan(
     )
 
     return CuttingPlan(
+        solver_backend=solver_backend,
         waste_objective=waste_objective,
         demand=demand,
         available_rolls=available_rolls,
@@ -576,6 +1042,82 @@ def _solver_float(solver: Any, method_name: str) -> float | None:
     return value
 
 
+def _finite_or_none(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+
+    if not isfinite(parsed):
+        return None
+    return parsed
+
+
+def _mpsolver_status_name(status: int, pywraplp: Any) -> str:
+    status_names = {
+        pywraplp.Solver.OPTIMAL: "OPTIMAL",
+        pywraplp.Solver.FEASIBLE: "FEASIBLE",
+        pywraplp.Solver.INFEASIBLE: "INFEASIBLE",
+        pywraplp.Solver.UNBOUNDED: "UNBOUNDED",
+        pywraplp.Solver.ABNORMAL: "ABNORMAL",
+        pywraplp.Solver.NOT_SOLVED: "NOT_SOLVED",
+    }
+    return status_names.get(status, f"UNKNOWN ({status})")
+
+
+def _cuopt_status_name(problem: Any) -> str:
+    status = getattr(problem, "Status", None)
+    name = getattr(status, "name", None)
+    if name:
+        return str(name).upper()
+    if status is not None:
+        return str(status).upper()
+    return "UNKNOWN"
+
+
+def _cuopt_is_optimal(status_name: str) -> bool:
+    return "OPTIMAL" in status_name.upper()
+
+
+def _cuopt_has_solution(problem: Any, status_name: str) -> bool:
+    normalized_status = status_name.upper()
+    if "OPTIMAL" in normalized_status or "FEASIBLE" in normalized_status:
+        return True
+
+    return _finite_or_none(getattr(problem, "ObjValue", None)) is not None
+
+
+def _cuopt_variable_values(problem: Any) -> dict[str, float]:
+    values = {}
+    for variable in problem.getVariables():
+        name = variable.getVariableName()
+        values[name] = float(variable.getValue())
+    return values
+
+
+def _cuopt_best_bound(problem: Any) -> float | None:
+    stats = getattr(problem, "SolutionStats", None)
+    if stats is None:
+        return None
+
+    for attribute in (
+        "BestBound",
+        "best_bound",
+        "MipBestBound",
+        "mip_best_bound",
+        "DualBound",
+        "dual_bound",
+    ):
+        value = getattr(stats, attribute, None)
+        if callable(value):
+            value = value()
+        parsed = _finite_or_none(value)
+        if parsed is not None:
+            return parsed
+
+    return None
+
+
 def _objective_gap_percent(
     objective_value: float | None,
     best_objective_bound: float | None,
@@ -591,6 +1133,10 @@ def _scaled_mass_tons(value: float | None) -> float | None:
         return None
 
     return max(0.0, value) / WASTE_OBJECTIVE_SCALE
+
+
+def _solution_int(value: float) -> int:
+    return max(0, int(round(value)))
 
 
 def _build_greedy_hint(
@@ -649,7 +1195,7 @@ def _build_greedy_hint(
 
 
 def _extract_roll_plans(
-    solver: Any,
+    value_lookup: Callable[[Any], float],
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
     cut_vars: dict[tuple[int, int, int], Any],
@@ -659,13 +1205,13 @@ def _extract_roll_plans(
     pattern_quantities: dict[tuple[int, tuple[int, ...]], int] = defaultdict(int)
 
     for roll_index, slot_index, used in used_vars:
-        if solver.Value(used) == 0:
+        if _solution_int(value_lookup(used)) == 0:
             continue
 
         counts = []
         for demand_index in range(len(demand)):
             variable = cut_vars.get((roll_index, slot_index, demand_index))
-            counts.append(0 if variable is None else solver.Value(variable))
+            counts.append(0 if variable is None else _solution_int(value_lookup(variable)))
 
         if any(counts):
             pattern_quantities[(roll_index, tuple(counts))] += 1

@@ -14,7 +14,10 @@ import pandas as pd
 import streamlit as st
 
 from planner import (
+    CP_SAT_BACKEND,
     DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
+    MILP_CPU_BACKEND,
+    MILP_GPU_BACKEND,
     OVER_REQUIRED_WASTE_OBJECTIVE,
     UNUSED_WIDTH_WASTE_OBJECTIVE,
     WASTE_OBJECTIVE_SCALE,
@@ -39,6 +42,7 @@ class SolverJob:
         bool,
         float | None,
         bool,
+        str,
         str,
     ]
 
@@ -127,10 +131,29 @@ def main() -> None:
     require_optimal_solution = st.checkbox(
         "Find proven optimal solution",
         help=(
-            "Run until OR-Tools proves the best possible plan. "
+            "Run until the selected solver proves the best possible plan. "
             "Use Interrupt run if you need to stop it."
         ),
     )
+    solver_backend = st.selectbox(
+        "Solver backend",
+        options=[CP_SAT_BACKEND, MILP_CPU_BACKEND, MILP_GPU_BACKEND],
+        format_func=_format_solver_backend,
+        help=(
+            "CP-SAT is the current solver. CPU MILP uses OR-Tools SCIP/CBC. "
+            "GPU MILP requires NVIDIA cuOpt installed on a supported NVIDIA GPU system."
+        ),
+    )
+    if solver_backend != CP_SAT_BACKEND:
+        st.info(
+            "MILP backends currently render a result after solve completion. "
+            "Use CP-SAT if you need intermediate solutions every 10 seconds."
+        )
+    if solver_backend == MILP_GPU_BACKEND and require_optimal_solution:
+        st.warning(
+            "GPU MILP solves cannot be interrupted mid-solve from this app yet. "
+            "For GPU runs, feasible mode with a time limit is safer."
+        )
     feasible_time_limit_seconds = None
     if not require_optimal_solution:
         feasible_time_limit_seconds = st.number_input(
@@ -153,6 +176,7 @@ def main() -> None:
             feasible_time_limit_seconds,
             adhere_to_order,
             waste_objective,
+            solver_backend,
         )
         st.rerun()
 
@@ -171,6 +195,7 @@ def main() -> None:
         feasible_time_limit_seconds,
         adhere_to_order,
         waste_objective,
+        solver_backend,
     ):
         _render_plan(
             st.session_state.current_plan,
@@ -216,6 +241,7 @@ def _start_solver_job(
     feasible_time_limit_seconds: float | None,
     adhere_to_order: bool,
     waste_objective: str,
+    solver_backend: str,
 ) -> None:
     result_queue = Queue()
     stop_event = Event()
@@ -230,6 +256,7 @@ def _start_solver_job(
             feasible_time_limit_seconds,
             adhere_to_order,
             waste_objective,
+            solver_backend,
         ),
         daemon=True,
     )
@@ -245,6 +272,7 @@ def _start_solver_job(
             feasible_time_limit_seconds,
             adhere_to_order,
             waste_objective,
+            solver_backend,
         ),
     )
     st.session_state.current_plan = None
@@ -268,6 +296,7 @@ def _run_solver_job(
     feasible_time_limit_seconds: float | None,
     adhere_to_order: bool,
     waste_objective: str,
+    solver_backend: str,
 ) -> None:
     def publish_progress(plan: CuttingPlan) -> None:
         result_queue.put(("progress", plan))
@@ -280,6 +309,7 @@ def _run_solver_job(
             time_limit_seconds=feasible_time_limit_seconds,
             adhere_to_order=adhere_to_order,
             waste_objective=waste_objective,
+            solver_backend=solver_backend,
             stop_event=stop_event,
             progress_callback=publish_progress,
         )
@@ -417,6 +447,18 @@ def _format_duration(seconds: float) -> str:
     if hours:
         return f"{hours:d}:{minutes:02d}:{seconds:02d}"
     return f"{minutes:d}:{seconds:02d}"
+
+
+def _format_solver_backend(solver_backend: str) -> str:
+    if solver_backend.startswith(f"{MILP_CPU_BACKEND}:"):
+        return f"MILP CPU ({solver_backend.split(':', 1)[1]})"
+
+    labels = {
+        CP_SAT_BACKEND: "CP-SAT (current)",
+        MILP_CPU_BACKEND: "MILP CPU (SCIP/CBC)",
+        MILP_GPU_BACKEND: "MILP GPU (NVIDIA cuOpt)",
+    }
+    return labels.get(solver_backend, solver_backend)
 
 
 def _render_upload_controls() -> None:
@@ -592,7 +634,10 @@ def _render_plan(
 
     st.divider()
     st.subheader(title)
-    status_text = f"Solver status: {plan.solver_status}"
+    status_text = (
+        f"Solver backend: {_format_solver_backend(plan.solver_backend)} "
+        f"| Solver status: {plan.solver_status}"
+    )
     if solver_elapsed_seconds is not None:
         status_text += f" | Solver time: {_format_duration(solver_elapsed_seconds)}"
     st.caption(status_text)
@@ -739,6 +784,7 @@ def _render_improvement_trajectory(
         float | None,
         bool,
         str,
+        str,
     ] | None,
 ) -> None:
     if st.session_state.get("plan_history_inputs") != inputs:
@@ -819,6 +865,7 @@ def _build_trajectory_rows(history: list[dict[str, object]]) -> list[dict[str, o
             {
                 "version": entry["version"],
                 "label": entry["label"],
+                "solver_backend": _format_solver_backend(plan.solver_backend),
                 "elapsed_seconds": entry["elapsed_seconds"],
                 "objective_waste_tons": round(_objective_waste_mass(plan), 3),
                 "objective_waste_percent": round(_objective_waste_percent(plan), 3),
@@ -844,6 +891,7 @@ def _build_trajectory_table(trajectory_df: pd.DataFrame) -> pd.DataFrame:
         [
             "version",
             "label",
+            "solver_backend",
             "elapsed",
             "objective_waste_tons",
             "objective_waste_percent",
@@ -955,6 +1003,8 @@ def _build_plan_metrics(plan: CuttingPlan) -> pd.DataFrame:
     return pd.DataFrame(
         [
             {"metric": "solver_status", "value": plan.solver_status},
+            {"metric": "solver_backend", "value": plan.solver_backend},
+            {"metric": "solver_backend_label", "value": _format_solver_backend(plan.solver_backend)},
             {"metric": "waste_objective", "value": plan.waste_objective},
             {"metric": "waste_objective_label", "value": _objective_waste_label(plan)},
             {"metric": "demand_items", "value": len(plan.demand)},
