@@ -131,6 +131,10 @@ def mass_from_roll(roll: AvailableRoll, strip: DemandItem) -> float:
     return roll.mass_tons * strip.width / roll.width
 
 
+def _usable_roll_width(roll: AvailableRoll, edge_trim_width_per_side: float) -> float:
+    return max(0.0, roll.width - 2 * edge_trim_width_per_side)
+
+
 def _build_demand_wiggle_room(
     demand: list[DemandItem],
     use_wiggle_room: bool,
@@ -195,6 +199,7 @@ def compute_plan(
     solver_backend: str = CP_SAT_BACKEND,
     use_wiggle_room: bool = False,
     wiggle_room_rows: list[dict[str, Any]] | None = None,
+    edge_trim_width_per_side: float = 0.0,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
 ) -> CuttingPlan:
@@ -209,6 +214,10 @@ def compute_plan(
             f"{', '.join(sorted(SOLVER_BACKENDS))}."
         )
 
+    edge_trim_width_per_side = _required_nonnegative_float(
+        edge_trim_width_per_side,
+        "edge trim width per side",
+    )
     demand, available_rolls = parse_inputs(demand_rows, available_roll_rows)
     demand = _merge_demand(demand)
     available_rolls = _merge_available_rolls(available_rolls)
@@ -240,6 +249,7 @@ def compute_plan(
             time_limit_seconds=None if require_optimal else time_limit_seconds,
             adhere_to_order=adhere_to_order,
             waste_objective=effective_waste_objective,
+            edge_trim_width_per_side=edge_trim_width_per_side,
             stop_event=stop_event,
             progress_callback=progress_callback,
         )
@@ -259,6 +269,7 @@ def compute_plan(
         time_limit_seconds=None if require_optimal else time_limit_seconds,
         adhere_to_order=adhere_to_order,
         waste_objective=effective_waste_objective,
+        edge_trim_width_per_side=edge_trim_width_per_side,
         stop_event=stop_event,
         progress_callback=progress_callback,
         allow_unmet_demand=True,
@@ -275,6 +286,7 @@ def _solve_with_backend(
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
     waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    edge_trim_width_per_side: float = 0.0,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
     allow_unmet_demand: bool = False,
@@ -289,6 +301,7 @@ def _solve_with_backend(
             time_limit_seconds=time_limit_seconds,
             adhere_to_order=adhere_to_order,
             waste_objective=waste_objective,
+            edge_trim_width_per_side=edge_trim_width_per_side,
             stop_event=stop_event,
             progress_callback=progress_callback,
             allow_unmet_demand=allow_unmet_demand,
@@ -303,6 +316,7 @@ def _solve_with_backend(
             time_limit_seconds=time_limit_seconds,
             adhere_to_order=adhere_to_order,
             waste_objective=waste_objective,
+            edge_trim_width_per_side=edge_trim_width_per_side,
             stop_event=stop_event,
             allow_unmet_demand=allow_unmet_demand,
         )
@@ -316,6 +330,7 @@ def _solve_with_backend(
             time_limit_seconds=time_limit_seconds,
             adhere_to_order=adhere_to_order,
             waste_objective=waste_objective,
+            edge_trim_width_per_side=edge_trim_width_per_side,
             stop_event=stop_event,
             allow_unmet_demand=allow_unmet_demand,
         )
@@ -332,6 +347,7 @@ def _solve_with_ortools(
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
     waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    edge_trim_width_per_side: float = 0.0,
     stop_event: Event | None = None,
     progress_callback: Callable[[CuttingPlan], None] | None = None,
     allow_unmet_demand: bool = False,
@@ -355,6 +371,10 @@ def _solve_with_ortools(
         for bound in demand_wiggle_room
     ]
     roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
+    usable_roll_width_values = [
+        _scale(_usable_roll_width(roll, edge_trim_width_per_side), WIDTH_SCALE)
+        for roll in available_rolls
+    ]
     roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
     roll_density_values = [
         max(1, _scale(roll.mass_tons / roll.width, DENSITY_SCALE))
@@ -363,20 +383,24 @@ def _solve_with_ortools(
     production_values = [
         [
             max(1, _scale(mass_from_roll(roll, demand_item), MASS_SCALE))
-            if roll.width >= demand_item.width
+            if _usable_roll_width(roll, edge_trim_width_per_side) >= demand_item.width
             else 0
             for demand_item in demand
         ]
         for roll in available_rolls
     ]
 
-    max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
+    max_slots = [
+        _max_roll_slots(roll, demand, edge_trim_width_per_side)
+        for roll in available_rolls
+    ]
     if sum(max_slots) == 0 and any(value > 0 for value in demand_minimum_mass_values):
         raise ValueError("No available roll can produce any demanded width")
 
     used_hint, cut_hint = _build_greedy_hint(
         demand=demand,
         available_rolls=available_rolls,
+        edge_trim_width_per_side=edge_trim_width_per_side,
         max_slots=max_slots,
         production_values=production_values,
     )
@@ -401,7 +425,10 @@ def _solve_with_ortools(
 
             slot_width_terms = []
             for demand_index, demand_item in enumerate(demand):
-                max_cuts = floor(roll.width / demand_item.width)
+                max_cuts = floor(
+                    _usable_roll_width(roll, edge_trim_width_per_side)
+                    / demand_item.width
+                )
                 if max_cuts <= 0:
                     continue
 
@@ -423,7 +450,7 @@ def _solve_with_ortools(
                 model.AddHint(cuts, cut_hint.get((roll_index, slot_index, demand_index), 0))
 
             slot_load = sum(slot_width_terms)
-            model.Add(slot_load <= roll_width_values[roll_index] * used)
+            model.Add(slot_load <= usable_roll_width_values[roll_index] * used)
             unused_width_waste_terms.append(
                 roll_density_values[roll_index]
                 * (roll_width_values[roll_index] * used - slot_load)
@@ -585,6 +612,7 @@ def _solve_with_milp_cpu(
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
     waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    edge_trim_width_per_side: float = 0.0,
     stop_event: Event | None = None,
     allow_unmet_demand: bool = False,
 ) -> CuttingPlan:
@@ -594,6 +622,7 @@ def _solve_with_milp_cpu(
         demand_wiggle_room=demand_wiggle_room,
         adhere_to_order=adhere_to_order,
         waste_objective=waste_objective,
+        edge_trim_width_per_side=edge_trim_width_per_side,
         allow_unmet_demand=allow_unmet_demand,
     )
     solver = model.solver
@@ -674,6 +703,7 @@ def _solve_with_milp_gpu(
     time_limit_seconds: float | None = DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     adhere_to_order: bool = True,
     waste_objective: str = UNUSED_WIDTH_WASTE_OBJECTIVE,
+    edge_trim_width_per_side: float = 0.0,
     stop_event: Event | None = None,
     allow_unmet_demand: bool = False,
 ) -> CuttingPlan:
@@ -695,6 +725,7 @@ def _solve_with_milp_gpu(
         demand_wiggle_room=demand_wiggle_room,
         adhere_to_order=adhere_to_order,
         waste_objective=waste_objective,
+        edge_trim_width_per_side=edge_trim_width_per_side,
         allow_unmet_demand=allow_unmet_demand,
     )
     with NamedTemporaryFile(suffix=".mps", delete=False) as model_file:
@@ -749,6 +780,7 @@ def _build_milp_model(
     demand_wiggle_room: list[DemandWiggleRoom],
     adhere_to_order: bool,
     waste_objective: str,
+    edge_trim_width_per_side: float,
     allow_unmet_demand: bool,
 ) -> MilpModel:
     try:
@@ -770,6 +802,10 @@ def _build_milp_model(
         for bound in demand_wiggle_room
     ]
     roll_width_values = [_scale(roll.width, WIDTH_SCALE) for roll in available_rolls]
+    usable_roll_width_values = [
+        _scale(_usable_roll_width(roll, edge_trim_width_per_side), WIDTH_SCALE)
+        for roll in available_rolls
+    ]
     roll_mass_values = [_scale(roll.mass_tons, MASS_SCALE) for roll in available_rolls]
     roll_density_values = [
         max(1, _scale(roll.mass_tons / roll.width, DENSITY_SCALE))
@@ -778,13 +814,16 @@ def _build_milp_model(
     production_values = [
         [
             max(1, _scale(mass_from_roll(roll, demand_item), MASS_SCALE))
-            if roll.width >= demand_item.width
+            if _usable_roll_width(roll, edge_trim_width_per_side) >= demand_item.width
             else 0
             for demand_item in demand
         ]
         for roll in available_rolls
     ]
-    max_slots = [_max_roll_slots(roll, demand) for roll in available_rolls]
+    max_slots = [
+        _max_roll_slots(roll, demand, edge_trim_width_per_side)
+        for roll in available_rolls
+    ]
     if sum(max_slots) == 0 and any(value > 0 for value in demand_minimum_mass_values):
         raise ValueError("No available roll can produce any demanded width")
 
@@ -812,7 +851,10 @@ def _build_milp_model(
 
             slot_width_terms = []
             for demand_index, demand_item in enumerate(demand):
-                max_cuts = floor(roll.width / demand_item.width)
+                max_cuts = floor(
+                    _usable_roll_width(roll, edge_trim_width_per_side)
+                    / demand_item.width
+                )
                 if max_cuts <= 0:
                     continue
 
@@ -838,7 +880,7 @@ def _build_milp_model(
                 objective_terms[cuts] -= roll_density_values[roll_index] * width_values[demand_index]
 
             slot_load = solver.Sum(slot_width_terms)
-            solver.Add(slot_load <= roll_width_values[roll_index] * used)
+            solver.Add(slot_load <= usable_roll_width_values[roll_index] * used)
 
         for first, second in zip(type_used_vars, type_used_vars[1:]):
             solver.Add(first >= second)
@@ -1339,6 +1381,7 @@ def _solution_int(value: float) -> int:
 def _build_greedy_hint(
     demand: list[DemandItem],
     available_rolls: list[AvailableRoll],
+    edge_trim_width_per_side: float,
     max_slots: list[int],
     production_values: list[list[int]],
 ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int, int], int]]:
@@ -1352,7 +1395,8 @@ def _build_greedy_hint(
         compatible_rolls = [
             roll_index
             for roll_index, roll in enumerate(available_rolls)
-            if roll.width >= demand_item.width and production_values[roll_index][demand_index] > 0
+            if _usable_roll_width(roll, edge_trim_width_per_side) >= demand_item.width
+            and production_values[roll_index][demand_index] > 0
         ]
         compatible_rolls.sort(
             key=lambda roll_index: (
@@ -1368,7 +1412,10 @@ def _build_greedy_hint(
                 if remaining_mass <= 0:
                     break
 
-                room = roll.width - used_width[(roll_index, slot_index)]
+                room = (
+                    _usable_roll_width(roll, edge_trim_width_per_side)
+                    - used_width[(roll_index, slot_index)]
+                )
                 cuts_that_fit = floor(room / demand_item.width)
                 if cuts_that_fit <= 0:
                     continue
@@ -1456,13 +1503,18 @@ def _extract_roll_plans(
     return plans
 
 
-def _max_roll_slots(roll: AvailableRoll, demand: list[DemandItem]) -> int:
+def _max_roll_slots(
+    roll: AvailableRoll,
+    demand: list[DemandItem],
+    edge_trim_width_per_side: float,
+) -> int:
     if roll.quantity is not None:
         return roll.quantity
 
+    usable_width = _usable_roll_width(roll, edge_trim_width_per_side)
     slots = 0
     for demand_item in demand:
-        max_cuts = floor(roll.width / demand_item.width)
+        max_cuts = floor(usable_width / demand_item.width)
         if max_cuts <= 0:
             continue
 
@@ -1552,6 +1604,17 @@ def _required_positive_float(value: Any, field_name: str) -> float:
 
     if parsed <= 0:
         raise ValueError(f"{field_name} must be greater than zero")
+    return parsed
+
+
+def _required_nonnegative_float(value: Any, field_name: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a number") from exc
+
+    if parsed < 0:
+        raise ValueError(f"{field_name} must be zero or greater")
     return parsed
 
 

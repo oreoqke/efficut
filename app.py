@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
-from dataclasses import dataclass
+import uuid
+from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
@@ -14,27 +16,37 @@ import pandas as pd
 import streamlit as st
 
 from planner import (
+    AvailableRoll,
     CP_SAT_BACKEND,
+    CutItem,
     DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS,
     DEFAULT_WIGGLE_LOWER_PERCENT,
     DEFAULT_WIGGLE_UPPER_PERCENT,
     MILP_CPU_BACKEND,
     MILP_GPU_BACKEND,
     OVER_REQUIRED_WASTE_OBJECTIVE,
+    RollPlan,
     UNUSED_WIDTH_WASTE_OBJECTIVE,
+    UnmetDemand,
     WASTE_OBJECTIVE_SCALE,
     WIGGLE_ROOM_LOSS_OBJECTIVE,
     CuttingPlan,
+    DemandItem,
+    DemandWiggleRoom,
     compute_plan,
 )
 
 
 st.set_page_config(page_title="Efficut Prototype", layout="wide")
-STATE_SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 3
+SAVED_JOB_SCHEMA_VERSION = 1
+SAVED_JOBS_DIR = Path("saved_jobs")
+JOB_QUERY_PARAM = "job"
 
 
 @dataclass
 class SolverJob:
+    job_id: str
     result_queue: Queue
     stop_event: Event
     thread: Thread
@@ -49,6 +61,7 @@ class SolverJob:
         str,
         bool,
         list[dict[str, object]],
+        float,
     ]
 
 
@@ -58,6 +71,7 @@ def main() -> None:
     _initialize_state()
     _collect_solver_job()
     _render_upload_controls()
+    _render_saved_job_link()
 
     left, right = st.columns([1, 1], gap="large")
 
@@ -116,8 +130,21 @@ def main() -> None:
     demand_rows = _rows_from_dataframe(demand_df)
     available_rows = _rows_from_dataframe(available_df)
 
+    edge_trim_width_per_side = st.number_input(
+        "Edge trim width per side",
+        min_value=0.0,
+        value=0.0,
+        step=0.5,
+        key="edge_trim_width_per_side",
+        help=(
+            "Width trimmed from each side of every used source roll. "
+            "Usable width is roll width minus two times this value."
+        ),
+    )
+
     use_over_required_total_waste = st.checkbox(
         "Count all mass over required demand as total waste",
+        key="use_over_required_total_waste",
         help=(
             "Off: optimize and report unused roll width as waste. "
             "On: optimize and report source mass used minus required demand mass."
@@ -130,7 +157,7 @@ def main() -> None:
     )
     adhere_to_order = st.checkbox(
         "Adhere to order",
-        value=True,
+        key="adhere_to_order",
         help=(
             "Prioritize meeting each cut width's demand, while limiting excess to the "
             "overage from the final cut needed to meet that demand."
@@ -138,6 +165,7 @@ def main() -> None:
     )
     require_optimal_solution = st.checkbox(
         "Find proven optimal solution",
+        key="require_optimal_solution",
         help=(
             "Run until the selected solver proves the best possible plan. "
             "Use Interrupt run if you need to stop it."
@@ -146,6 +174,7 @@ def main() -> None:
     solver_backend = st.selectbox(
         "Solver backend",
         options=[CP_SAT_BACKEND, MILP_CPU_BACKEND, MILP_GPU_BACKEND],
+        key="solver_backend",
         format_func=_format_solver_backend,
         help=(
             "CP-SAT is the current solver. CPU MILP uses OR-Tools SCIP/CBC. "
@@ -164,6 +193,7 @@ def main() -> None:
         )
     use_wiggle_room = st.checkbox(
         "Use wiggle-room",
+        key="use_wiggle_room",
         help=(
             "Allow each width to underproduce down to its lower bound and "
             "overproduce freely up to its upper bound. Mass produced above the "
@@ -179,8 +209,8 @@ def main() -> None:
         feasible_time_limit_seconds = st.number_input(
             "Feasible search time limit (seconds)",
             min_value=1.0,
-            value=float(DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS),
             step=5.0,
+            key="feasible_time_limit_seconds",
             help="When optimal search is off, return the best feasible plan found within this time.",
         )
     solver_job = st.session_state.get("solver_job")
@@ -197,6 +227,7 @@ def main() -> None:
             solver_backend,
             use_wiggle_room,
             wiggle_room_rows,
+            edge_trim_width_per_side,
         )
         st.rerun()
 
@@ -218,6 +249,7 @@ def main() -> None:
         solver_backend,
         use_wiggle_room,
         wiggle_room_rows,
+        edge_trim_width_per_side,
     ):
         _render_plan(
             st.session_state.current_plan,
@@ -229,31 +261,475 @@ def main() -> None:
 
 def _initialize_state() -> None:
     if st.session_state.get("state_schema_version") != STATE_SCHEMA_VERSION:
-        st.session_state.demand_rows = [
-            {"width": 24.0, "mass_tons": 8.5},
-            {"width": 18.0, "mass_tons": 5.0},
-            {"width": 12.0, "mass_tons": 6.25},
-        ]
-        st.session_state.available_rows = [
-            {"width": 60.0, "mass_tons": 10.0, "quantity": 2},
-            {"width": 48.0, "mass_tons": 8.0, "quantity": None},
-        ]
+        st.session_state.demand_rows = _default_demand_rows()
+        st.session_state.available_rows = _default_available_rows()
         st.session_state.input_revision = st.session_state.get("input_revision", 0) + 1
         st.session_state.state_schema_version = STATE_SCHEMA_VERSION
 
     if "demand_rows" not in st.session_state:
-        st.session_state.demand_rows = [
-            {"width": 24.0, "mass_tons": 8.5},
-            {"width": 18.0, "mass_tons": 5.0},
-            {"width": 12.0, "mass_tons": 6.25},
-        ]
+        st.session_state.demand_rows = _default_demand_rows()
     if "available_rows" not in st.session_state:
-        st.session_state.available_rows = [
-            {"width": 60.0, "mass_tons": 10.0, "quantity": 2},
-            {"width": 48.0, "mass_tons": 8.0, "quantity": None},
-        ]
+        st.session_state.available_rows = _default_available_rows()
     if "input_revision" not in st.session_state:
         st.session_state.input_revision = 0
+    if "use_over_required_total_waste" not in st.session_state:
+        st.session_state.use_over_required_total_waste = False
+    if "adhere_to_order" not in st.session_state:
+        st.session_state.adhere_to_order = True
+    if "require_optimal_solution" not in st.session_state:
+        st.session_state.require_optimal_solution = False
+    if "solver_backend" not in st.session_state:
+        st.session_state.solver_backend = CP_SAT_BACKEND
+    if "use_wiggle_room" not in st.session_state:
+        st.session_state.use_wiggle_room = False
+    if "feasible_time_limit_seconds" not in st.session_state:
+        st.session_state.feasible_time_limit_seconds = float(
+            DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS
+        )
+    if "edge_trim_width_per_side" not in st.session_state:
+        st.session_state.edge_trim_width_per_side = 0.0
+
+    _load_saved_job_from_query_params()
+
+
+def _default_demand_rows() -> list[dict[str, object]]:
+    return [
+        {"width": 24.0, "mass_tons": 8.5},
+        {"width": 18.0, "mass_tons": 5.0},
+        {"width": 12.0, "mass_tons": 6.25},
+    ]
+
+
+def _default_available_rows() -> list[dict[str, object]]:
+    return [
+        {"width": 60.0, "mass_tons": 10.0, "quantity": 2},
+        {"width": 48.0, "mass_tons": 8.0, "quantity": None},
+    ]
+
+
+def _load_saved_job_from_query_params() -> None:
+    job_id = _get_query_job_id()
+    if not job_id:
+        return
+    if st.session_state.get("loaded_query_job_id") == job_id:
+        return
+
+    st.session_state.loaded_query_job_id = job_id
+    try:
+        payload = _read_saved_job(job_id)
+    except ValueError as exc:
+        st.session_state.saved_job_load_error = str(exc)
+        return
+
+    _apply_saved_job(payload)
+    st.session_state.saved_job_load_error = None
+    st.session_state.current_job_id = job_id
+
+
+def _apply_saved_job(payload: dict[str, object]) -> None:
+    inputs = payload.get("inputs")
+    if not isinstance(inputs, dict):
+        raise ValueError("Saved job is missing inputs.")
+
+    st.session_state.demand_rows = list(inputs.get("demand_rows") or [])
+    st.session_state.available_rows = list(inputs.get("available_rows") or [])
+    st.session_state.require_optimal_solution = bool(inputs.get("require_optimal", False))
+    st.session_state.feasible_time_limit_seconds = float(
+        inputs.get("feasible_time_limit_seconds")
+        or DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS
+    )
+    st.session_state.adhere_to_order = bool(inputs.get("adhere_to_order", True))
+    st.session_state.use_over_required_total_waste = (
+        inputs.get("waste_objective") == OVER_REQUIRED_WASTE_OBJECTIVE
+    )
+    st.session_state.solver_backend = str(inputs.get("solver_backend") or CP_SAT_BACKEND)
+    st.session_state.use_wiggle_room = bool(inputs.get("use_wiggle_room", False))
+    st.session_state.loaded_wiggle_room_rows = list(inputs.get("wiggle_room_rows") or [])
+    st.session_state.edge_trim_width_per_side = float(
+        inputs.get("edge_trim_width_per_side") or 0.0
+    )
+    st.session_state.input_revision += 1
+    st.session_state.uploaded_file_signature = None
+    inputs_tuple = _inputs_tuple_from_payload(inputs)
+    history = _history_from_payload(payload.get("history", []))
+
+    result = payload.get("result")
+    if isinstance(result, dict) and isinstance(result.get("plan"), dict):
+        plan = _plan_from_payload(result["plan"])
+        if not history:
+            history = [
+                {
+                    "version": 1,
+                    "label": "final",
+                    "elapsed_seconds": result.get("elapsed_seconds") or 0.0,
+                    "plan": plan,
+                }
+            ]
+        st.session_state.current_plan = plan
+        st.session_state.current_plan_inputs = inputs_tuple
+        st.session_state.current_plan_elapsed_seconds = result.get("elapsed_seconds")
+        st.session_state.plan_history = history
+        st.session_state.plan_history_inputs = inputs_tuple
+        st.session_state.solver_error = None
+        st.session_state.saved_job_load_notice = None
+        return
+
+    if history:
+        latest_entry = history[-1]
+        st.session_state.current_plan = latest_entry["plan"]
+        st.session_state.current_plan_inputs = inputs_tuple
+        st.session_state.current_plan_elapsed_seconds = latest_entry.get("elapsed_seconds")
+        st.session_state.plan_history = history
+        st.session_state.plan_history_inputs = inputs_tuple
+        st.session_state.solver_error = None
+        st.session_state.saved_job_load_notice = None
+        return
+
+    error = payload.get("error")
+    status = str(payload.get("status") or "unknown")
+    st.session_state.current_plan = None
+    st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_elapsed_seconds = None
+    st.session_state.plan_history = []
+    st.session_state.plan_history_inputs = None
+    st.session_state.solver_error = str(error) if error else None
+    st.session_state.saved_job_load_notice = (
+        "This saved job has inputs but no persisted solver versions yet. "
+        "If it was created before history persistence existed, or the server restarted "
+        "before the run completed, click Compute plan to regenerate the result."
+        if status == "running" and not error
+        else None
+    )
+
+
+def _render_saved_job_link() -> None:
+    load_error = st.session_state.get("saved_job_load_error")
+    if load_error:
+        st.warning(load_error)
+    load_notice = st.session_state.get("saved_job_load_notice")
+    if load_notice:
+        st.info(load_notice)
+
+    job_id = st.session_state.get("current_job_id") or _get_query_job_id()
+    if not job_id:
+        return
+
+    link = _job_link(str(job_id))
+    with st.expander("Saved job link", expanded=False):
+        st.caption(
+            "This link reloads the saved inputs, solver versions, graph, and final result "
+            "on this Streamlit server."
+        )
+        st.code(link)
+        st.markdown(f"[Open saved job]({link})")
+
+
+def _create_saved_job(
+    demand_rows: list[dict[str, object]],
+    available_rows: list[dict[str, object]],
+    require_optimal: bool,
+    feasible_time_limit_seconds: float | None,
+    adhere_to_order: bool,
+    waste_objective: str,
+    solver_backend: str,
+    use_wiggle_room: bool,
+    wiggle_room_rows: list[dict[str, object]],
+    edge_trim_width_per_side: float,
+) -> str:
+    job_id = uuid.uuid4().hex
+    payload = {
+        "schema_version": SAVED_JOB_SCHEMA_VERSION,
+        "job_id": job_id,
+        "created_at": _utc_timestamp(),
+        "updated_at": _utc_timestamp(),
+        "status": "running",
+        "history": [],
+        "inputs": _inputs_payload(
+            demand_rows=demand_rows,
+            available_rows=available_rows,
+            require_optimal=require_optimal,
+            feasible_time_limit_seconds=feasible_time_limit_seconds,
+            adhere_to_order=adhere_to_order,
+            waste_objective=waste_objective,
+            solver_backend=solver_backend,
+            use_wiggle_room=use_wiggle_room,
+            wiggle_room_rows=wiggle_room_rows,
+            edge_trim_width_per_side=edge_trim_width_per_side,
+        ),
+    }
+    _write_saved_job(job_id, payload)
+    return job_id
+
+
+def _update_saved_job_success(
+    job_id: str,
+    plan: CuttingPlan,
+    elapsed_seconds: float | None,
+    history: list[dict[str, object]],
+) -> None:
+    payload = _read_saved_job(job_id)
+    payload["status"] = "success"
+    payload["updated_at"] = _utc_timestamp()
+    payload["history"] = _serialize_plan_history(history)
+    payload["result"] = {
+        "elapsed_seconds": max(0.0, float(elapsed_seconds or 0.0)),
+        "plan": asdict(plan),
+    }
+    payload.pop("error", None)
+    _write_saved_job(job_id, payload)
+
+
+def _update_saved_job_history(
+    job_id: str,
+    history: list[dict[str, object]],
+) -> None:
+    payload = _read_saved_job(job_id)
+    payload["status"] = "running"
+    payload["updated_at"] = _utc_timestamp()
+    payload["history"] = _serialize_plan_history(history)
+    _write_saved_job(job_id, payload)
+
+
+def _update_saved_job_error(
+    job_id: str,
+    error_message: str,
+    elapsed_seconds: float | None,
+    history: list[dict[str, object]],
+) -> None:
+    payload = _read_saved_job(job_id)
+    payload["status"] = "error"
+    payload["updated_at"] = _utc_timestamp()
+    payload["elapsed_seconds"] = max(0.0, float(elapsed_seconds or 0.0))
+    payload["error"] = error_message
+    payload["history"] = _serialize_plan_history(history)
+    payload.pop("result", None)
+    _write_saved_job(job_id, payload)
+
+
+def _inputs_payload(
+    demand_rows: list[dict[str, object]],
+    available_rows: list[dict[str, object]],
+    require_optimal: bool,
+    feasible_time_limit_seconds: float | None,
+    adhere_to_order: bool,
+    waste_objective: str,
+    solver_backend: str,
+    use_wiggle_room: bool,
+    wiggle_room_rows: list[dict[str, object]],
+    edge_trim_width_per_side: float,
+) -> dict[str, object]:
+    return _json_safe(
+        {
+            "demand_rows": demand_rows,
+            "available_rows": available_rows,
+            "require_optimal": require_optimal,
+            "feasible_time_limit_seconds": feasible_time_limit_seconds,
+            "adhere_to_order": adhere_to_order,
+            "waste_objective": waste_objective,
+            "solver_backend": solver_backend,
+            "use_wiggle_room": use_wiggle_room,
+            "wiggle_room_rows": wiggle_room_rows,
+            "edge_trim_width_per_side": edge_trim_width_per_side,
+        }
+    )
+
+
+def _inputs_tuple_from_payload(
+    inputs: dict[str, object],
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    bool,
+    float | None,
+    bool,
+    str,
+    str,
+    bool,
+    list[dict[str, object]],
+    float,
+]:
+    return (
+        list(inputs.get("demand_rows") or []),
+        list(inputs.get("available_rows") or []),
+        bool(inputs.get("require_optimal", False)),
+        inputs.get("feasible_time_limit_seconds"),
+        bool(inputs.get("adhere_to_order", True)),
+        str(inputs.get("waste_objective") or UNUSED_WIDTH_WASTE_OBJECTIVE),
+        str(inputs.get("solver_backend") or CP_SAT_BACKEND),
+        bool(inputs.get("use_wiggle_room", False)),
+        list(inputs.get("wiggle_room_rows") or []),
+        float(inputs.get("edge_trim_width_per_side") or 0.0),
+    )
+
+
+def _read_saved_job(job_id: str) -> dict[str, object]:
+    if not _is_valid_job_id(job_id):
+        raise ValueError("Invalid saved job id.")
+
+    path = _saved_job_path(job_id)
+    if not path.exists():
+        raise ValueError(f"Saved job not found: {job_id}")
+
+    try:
+        with path.open(encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Saved job is not valid JSON: {job_id}") from exc
+
+    if payload.get("schema_version") != SAVED_JOB_SCHEMA_VERSION:
+        raise ValueError(f"Saved job uses an unsupported schema: {job_id}")
+    return payload
+
+
+def _write_saved_job(job_id: str, payload: dict[str, object]) -> None:
+    if not _is_valid_job_id(job_id):
+        raise ValueError("Invalid saved job id.")
+
+    SAVED_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    path = _saved_job_path(job_id)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(_json_safe(payload), handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def _saved_job_path(job_id: str) -> Path:
+    return SAVED_JOBS_DIR / f"{job_id}.json"
+
+
+def _is_valid_job_id(job_id: str) -> bool:
+    return bool(job_id) and all(character in "0123456789abcdef" for character in job_id)
+
+
+def _get_query_job_id() -> str | None:
+    try:
+        value = st.query_params.get(JOB_QUERY_PARAM)
+    except Exception:
+        value = st.experimental_get_query_params().get(JOB_QUERY_PARAM)
+
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value is None:
+        return None
+    return str(value).strip() or None
+
+
+def _set_query_job_id(job_id: str) -> None:
+    try:
+        st.query_params[JOB_QUERY_PARAM] = job_id
+    except Exception:
+        params = st.experimental_get_query_params()
+        params[JOB_QUERY_PARAM] = job_id
+        st.experimental_set_query_params(**params)
+
+
+def _job_link(job_id: str) -> str:
+    return f"?{JOB_QUERY_PARAM}={job_id}"
+
+
+def _utc_timestamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _json_safe(value: object) -> object:
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return None if pd.isna(value) else value
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if hasattr(value, "item"):
+        return _json_safe(value.item())
+    return value
+
+
+def _plan_from_payload(payload: dict[str, object]) -> CuttingPlan:
+    rolls = []
+    for roll in payload.get("rolls", []):
+        roll_data = dict(roll)
+        roll_data["cuts"] = [CutItem(**cut) for cut in roll_data.get("cuts", [])]
+        rolls.append(RollPlan(**roll_data))
+
+    return CuttingPlan(
+        solver_backend=payload["solver_backend"],
+        waste_objective=payload["waste_objective"],
+        uses_wiggle_room=payload["uses_wiggle_room"],
+        wiggle_room=[
+            DemandWiggleRoom(**item) for item in payload.get("wiggle_room", [])
+        ],
+        demand=[DemandItem(**item) for item in payload.get("demand", [])],
+        available_rolls=[
+            AvailableRoll(**item) for item in payload.get("available_rolls", [])
+        ],
+        rolls=rolls,
+        total_waste_width=payload["total_waste_width"],
+        total_waste_mass_tons=payload["total_waste_mass_tons"],
+        total_waste_percent=payload["total_waste_percent"],
+        total_over_required_waste_mass_tons=payload[
+            "total_over_required_waste_mass_tons"
+        ],
+        total_over_required_waste_percent=payload["total_over_required_waste_percent"],
+        total_source_mass_tons=payload["total_source_mass_tons"],
+        total_required_mass_tons=payload["total_required_mass_tons"],
+        total_unmet_demand_mass_tons=payload["total_unmet_demand_mass_tons"],
+        total_unmet_demand_percent=payload["total_unmet_demand_percent"],
+        unmet_demand=[
+            UnmetDemand(**item) for item in payload.get("unmet_demand", [])
+        ],
+        solver_status=payload["solver_status"],
+        objective_value=payload.get("objective_value"),
+        best_objective_bound=payload.get("best_objective_bound"),
+        objective_gap_percent=payload.get("objective_gap_percent"),
+        best_bound_objective_waste_mass_tons=payload.get(
+            "best_bound_objective_waste_mass_tons"
+        ),
+        best_bound_objective_waste_percent=payload.get(
+            "best_bound_objective_waste_percent"
+        ),
+        best_bound_unused_width_waste_mass_tons=payload.get(
+            "best_bound_unused_width_waste_mass_tons"
+        ),
+        best_bound_unused_width_waste_percent=payload.get(
+            "best_bound_unused_width_waste_percent"
+        ),
+    )
+
+
+def _serialize_plan_history(history: list[dict[str, object]]) -> list[dict[str, object]]:
+    serialized = []
+    for index, entry in enumerate(history, start=1):
+        plan = entry.get("plan")
+        if not isinstance(plan, CuttingPlan):
+            continue
+        serialized.append(
+            {
+                "version": int(entry.get("version") or index),
+                "label": str(entry.get("label") or "intermediate"),
+                "elapsed_seconds": max(0.0, float(entry.get("elapsed_seconds") or 0.0)),
+                "plan": asdict(plan),
+            }
+        )
+    return serialized
+
+
+def _history_from_payload(history_payload: object) -> list[dict[str, object]]:
+    if not isinstance(history_payload, list):
+        return []
+
+    history = []
+    for index, entry in enumerate(history_payload, start=1):
+        if not isinstance(entry, dict) or not isinstance(entry.get("plan"), dict):
+            continue
+        history.append(
+            {
+                "version": int(entry.get("version") or index),
+                "label": str(entry.get("label") or "intermediate"),
+                "elapsed_seconds": max(0.0, float(entry.get("elapsed_seconds") or 0.0)),
+                "plan": _plan_from_payload(entry["plan"]),
+            }
+        )
+    return history
 
 
 def _start_solver_job(
@@ -266,7 +742,21 @@ def _start_solver_job(
     solver_backend: str,
     use_wiggle_room: bool,
     wiggle_room_rows: list[dict[str, object]],
+    edge_trim_width_per_side: float,
 ) -> None:
+    job_id = _create_saved_job(
+        demand_rows=demand_rows,
+        available_rows=available_rows,
+        require_optimal=require_optimal,
+        feasible_time_limit_seconds=feasible_time_limit_seconds,
+        adhere_to_order=adhere_to_order,
+        waste_objective=waste_objective,
+        solver_backend=solver_backend,
+        use_wiggle_room=use_wiggle_room,
+        wiggle_room_rows=wiggle_room_rows,
+        edge_trim_width_per_side=edge_trim_width_per_side,
+    )
+    _set_query_job_id(job_id)
     result_queue = Queue()
     stop_event = Event()
     thread = Thread(
@@ -283,10 +773,12 @@ def _start_solver_job(
             solver_backend,
             use_wiggle_room,
             wiggle_room_rows,
+            edge_trim_width_per_side,
         ),
         daemon=True,
     )
     st.session_state.solver_job = SolverJob(
+        job_id=job_id,
         result_queue=result_queue,
         stop_event=stop_event,
         thread=thread,
@@ -301,6 +793,7 @@ def _start_solver_job(
             solver_backend,
             use_wiggle_room,
             wiggle_room_rows,
+            edge_trim_width_per_side,
         ),
     )
     st.session_state.current_plan = None
@@ -312,6 +805,7 @@ def _start_solver_job(
     st.session_state.plan_history = []
     st.session_state.plan_history_inputs = st.session_state.solver_job.inputs
     st.session_state.solver_error = None
+    st.session_state.current_job_id = job_id
     thread.start()
 
 
@@ -327,6 +821,7 @@ def _run_solver_job(
     solver_backend: str,
     use_wiggle_room: bool,
     wiggle_room_rows: list[dict[str, object]],
+    edge_trim_width_per_side: float,
 ) -> None:
     def publish_progress(plan: CuttingPlan) -> None:
         result_queue.put(("progress", plan))
@@ -342,6 +837,7 @@ def _run_solver_job(
             solver_backend=solver_backend,
             use_wiggle_room=use_wiggle_room,
             wiggle_room_rows=wiggle_room_rows,
+            edge_trim_width_per_side=edge_trim_width_per_side,
             stop_event=stop_event,
             progress_callback=publish_progress,
         )
@@ -401,8 +897,20 @@ def _collect_solver_job() -> None:
         st.session_state.intermediate_plan_inputs = None
         st.session_state.intermediate_plan_elapsed_seconds = None
         st.session_state.solver_error = None
+        _update_saved_job_success(
+            job.job_id,
+            final_payload,
+            st.session_state.current_plan_elapsed_seconds,
+            st.session_state.get("plan_history", []),
+        )
     else:
         st.session_state.solver_error = str(final_payload)
+        _update_saved_job_error(
+            job.job_id,
+            str(final_payload),
+            st.session_state.current_plan_elapsed_seconds,
+            st.session_state.get("plan_history", []),
+        )
 
 
 def _solver_job_is_running(job: SolverJob | None) -> bool:
@@ -514,17 +1022,29 @@ def _render_wiggle_room_editor(demand_rows: list[dict[str, object]]) -> list[dic
     signature = hashlib.sha256(
         ",".join(f"{width:g}" for width in widths).encode("utf-8")
     ).hexdigest()[:12]
+    loaded_bounds = {
+        float(row["width"]): row
+        for row in st.session_state.pop("loaded_wiggle_room_rows", [])
+        if row.get("width") is not None
+    }
+    default_bounds = []
+    for width in widths:
+        loaded_row = loaded_bounds.get(width, {})
+        default_bounds.append(
+            {
+                "width": width,
+                "lower_percent": loaded_row.get(
+                    "lower_percent",
+                    DEFAULT_WIGGLE_LOWER_PERCENT,
+                ),
+                "upper_percent": loaded_row.get(
+                    "upper_percent",
+                    DEFAULT_WIGGLE_UPPER_PERCENT,
+                ),
+            }
+        )
     bounds_df = st.data_editor(
-        pd.DataFrame(
-            [
-                {
-                    "width": width,
-                    "lower_percent": DEFAULT_WIGGLE_LOWER_PERCENT,
-                    "upper_percent": DEFAULT_WIGGLE_UPPER_PERCENT,
-                }
-                for width in widths
-            ]
-        ),
+        pd.DataFrame(default_bounds),
         use_container_width=True,
         hide_index=True,
         num_rows="fixed",
@@ -884,6 +1404,7 @@ def _record_plan_history(
     )
     st.session_state.plan_history = history
     st.session_state.plan_history_inputs = job.inputs
+    _update_saved_job_history(job.job_id, history)
 
 
 def _render_improvement_trajectory(
@@ -897,6 +1418,7 @@ def _render_improvement_trajectory(
         str,
         bool,
         list[dict[str, object]],
+        float,
     ] | None,
 ) -> None:
     if st.session_state.get("plan_history_inputs") != inputs:
