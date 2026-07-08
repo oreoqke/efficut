@@ -11,6 +11,26 @@ streamlit run app.py
 
 `planner.py` parses and validates input rows, then uses the selected optimization backend to choose source rolls and slit patterns while satisfying demanded mass.
 
+## Stock Database Lookup
+
+The app can fetch available metal stock from the ERP stock endpoint and load it into the `Available rolls` table. Configure credentials with environment variables before starting Streamlit:
+
+```bash
+export STOCK_DB_USER="..."
+export STOCK_DB_PASSWORD="..."
+streamlit run app.py
+```
+
+Alternatively, add Streamlit secrets in `.streamlit/secrets.toml`:
+
+```toml
+[stock_db]
+username = "..."
+password = "..."
+```
+
+Use the `Stock database` expander to select `Лента` or `Рулон`, `хк` or `оц`, and a thickness such as `1.50`. By default, each returned stock series is loaded as one available roll with `quantity = 1`. The `Stock preprocessing` option can instead round mass to `0.05 t` or `0.10 t` and merge rows with the same width plus rounded mass. Rounded modes can solve faster, but they slightly change the stock mass used by the planner.
+
 The model treats each source roll as having uniform mass across its width. For example, cutting a 24-wide strip from a 60-wide, 10-ton roll produces `10 * 24 / 60 = 4` tons of that strip.
 
 The default objective is to minimize unused-width waste. If "Count all mass over required demand as total waste" is checked, the objective switches to minimizing:

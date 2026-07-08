@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -35,6 +36,15 @@ from planner import (
     DemandWiggleRoom,
     compute_plan,
 )
+from stock_client import (
+    STOCK_DB_FINISHES,
+    STOCK_DB_FORMS,
+    STOCK_DB_THICKNESSES,
+    StockDatabaseError,
+    StockItem,
+    fetch_stock_items,
+    stock_items_to_available_rows,
+)
 
 
 st.set_page_config(page_title="Efficut Prototype", layout="wide")
@@ -42,6 +52,11 @@ STATE_SCHEMA_VERSION = 3
 SAVED_JOB_SCHEMA_VERSION = 1
 SAVED_JOBS_DIR = Path("saved_jobs")
 JOB_QUERY_PARAM = "job"
+STOCK_PREPROCESSING_OPTIONS: dict[str, float | None] = {
+    "Exact stock rows": None,
+    "Round mass to 0.05 t": 0.05,
+    "Round mass to 0.10 t": 0.10,
+}
 
 
 @dataclass
@@ -71,6 +86,7 @@ def main() -> None:
     _initialize_state()
     _collect_solver_job()
     _render_upload_controls()
+    _render_stock_controls()
     _render_saved_job_link()
 
     left, right = st.columns([1, 1], gap="large")
@@ -1105,18 +1121,244 @@ def _render_upload_controls() -> None:
         st.session_state.uploaded_file_signature = signature
         st.session_state.upload_error = None
         st.session_state.demand_rows = _rows_from_dataframe(demand_df)
-        st.session_state.available_rows = _rows_from_dataframe(available_df)
+        available_rows = _rows_from_dataframe(available_df)
+        if available_rows:
+            st.session_state.available_rows = available_rows
         st.session_state.input_revision += 1
-        st.session_state.current_plan = None
-        st.session_state.current_plan_inputs = None
-        st.session_state.current_plan_elapsed_seconds = None
-        st.session_state.intermediate_plan = None
-        st.session_state.intermediate_plan_inputs = None
-        st.session_state.intermediate_plan_elapsed_seconds = None
-        st.session_state.plan_history = []
-        st.session_state.plan_history_inputs = None
-        st.session_state.solver_error = None
+        _clear_plan_state()
         st.rerun()
+
+
+def _render_stock_controls() -> None:
+    with st.expander("Stock database", expanded=False):
+        st.caption(
+            "Fetch ERP stock by nomenclature and thickness, then load it into Available rolls."
+        )
+        product_col, finish_col, thickness_col = st.columns(3)
+        product_form = product_col.selectbox(
+            "Type",
+            options=list(STOCK_DB_FORMS),
+            key="stock_product_form",
+        )
+        finish = finish_col.selectbox(
+            "Material",
+            options=list(STOCK_DB_FINISHES),
+            key="stock_finish",
+            format_func=_format_stock_finish,
+        )
+        thickness_options = list(STOCK_DB_THICKNESSES) + ["Custom"]
+        thickness_selection = thickness_col.selectbox(
+            "Thickness",
+            options=thickness_options,
+            index=STOCK_DB_THICKNESSES.index("1.50"),
+            key="stock_thickness",
+        )
+        thickness = str(thickness_selection)
+        if thickness_selection == "Custom":
+            thickness = st.text_input(
+                "Custom thickness",
+                value=st.session_state.get("stock_custom_thickness", "1.50"),
+                key="stock_custom_thickness",
+            )
+        stock_preprocessing = st.selectbox(
+            "Stock preprocessing",
+            options=list(STOCK_PREPROCESSING_OPTIONS),
+            key="stock_preprocessing",
+            help=(
+                "Exact keeps every stock series as one planner row. "
+                "Rounding mass merges rows with the same width and rounded mass for faster solves."
+            ),
+        )
+        mass_rounding_tons = STOCK_PREPROCESSING_OPTIONS[stock_preprocessing]
+
+        username, password = _stock_credentials_from_config()
+        if username and password:
+            st.caption("Stock database credentials are loaded from environment or Streamlit secrets.")
+        else:
+            st.info(
+                "Set STOCK_DB_USER and STOCK_DB_PASSWORD, or enter temporary credentials here."
+            )
+            credential_cols = st.columns(2)
+            username = credential_cols[0].text_input(
+                "Stock database user",
+                value=username or "",
+                key="stock_db_username",
+            )
+            password = credential_cols[1].text_input(
+                "Stock database password",
+                value=password or "",
+                type="password",
+                key="stock_db_password",
+            )
+
+        fetch_disabled = not username or not password
+        if st.button("Fetch stock", disabled=fetch_disabled, key="fetch_stock"):
+            try:
+                items = fetch_stock_items(
+                    product_form=str(product_form),
+                    finish=str(finish),
+                    thickness=thickness,
+                    username=str(username),
+                    password=str(password),
+                )
+            except StockDatabaseError as exc:
+                st.session_state.stock_lookup_error = str(exc)
+                st.session_state.stock_lookup_items = []
+                st.session_state.stock_lookup_query = None
+            else:
+                st.session_state.stock_lookup_error = None
+                st.session_state.stock_lookup_items = items
+                st.session_state.stock_lookup_query = {
+                    "product_form": product_form,
+                    "finish": finish,
+                    "thickness": thickness,
+                }
+
+        if st.session_state.get("stock_lookup_error"):
+            st.error(st.session_state.stock_lookup_error)
+
+        items = st.session_state.get("stock_lookup_items") or []
+        query = st.session_state.get("stock_lookup_query")
+        if query is not None and not items and not st.session_state.get("stock_lookup_error"):
+            st.info("No stock rows returned for the selected material.")
+            return
+        if not items:
+            return
+
+        available_rows = stock_items_to_available_rows(
+            items,
+            mass_rounding_tons=mass_rounding_tons,
+        )
+        _render_stock_preview(items, available_rows, mass_rounding_tons)
+        if not available_rows:
+            st.warning("The stock response did not contain any positive width and mass rows.")
+            return
+
+        solver_running = _solver_job_is_running(st.session_state.get("solver_job"))
+        replace_col, append_col = st.columns(2)
+        if replace_col.button(
+            "Replace available rolls",
+            disabled=solver_running,
+            key="replace_available_with_stock",
+        ):
+            st.session_state.available_rows = available_rows
+            st.session_state.input_revision += 1
+            _clear_plan_state()
+            st.rerun()
+        if append_col.button(
+            "Append to available rolls",
+            disabled=solver_running,
+            key="append_available_with_stock",
+        ):
+            st.session_state.available_rows = (
+                list(st.session_state.available_rows) + available_rows
+            )
+            st.session_state.input_revision += 1
+            _clear_plan_state()
+            st.rerun()
+        if solver_running:
+            st.warning("Stop the running solver before applying fetched stock.")
+
+
+def _format_stock_finish(finish: str) -> str:
+    labels = {
+        "хк": "Cold rolled (хк)",
+        "оц": "Zinc (оц)",
+    }
+    return labels.get(finish, finish)
+
+
+def _stock_credentials_from_config() -> tuple[str | None, str | None]:
+    username = os.environ.get("STOCK_DB_USER") or _stock_secret("username")
+    password = os.environ.get("STOCK_DB_PASSWORD") or _stock_secret("password")
+    return username, password
+
+
+def _stock_secret(key: str) -> str | None:
+    try:
+        section = st.secrets.get("stock_db", {})
+    except Exception:
+        return None
+
+    if not hasattr(section, "get"):
+        return None
+    value = section.get(key)
+    return str(value) if value else None
+
+
+def _render_stock_preview(
+    items: list[StockItem],
+    available_rows: list[dict[str, object]],
+    mass_rounding_tons: float | None,
+) -> None:
+    source_mass = sum(item.mass_tons for item in items if item.mass_tons > 0)
+    planner_mass = sum(
+        float(row["mass_tons"]) * int(row.get("quantity") or 1)
+        for row in available_rows
+    )
+    unique_widths = {float(row["width"]) for row in available_rows}
+    mass_delta = planner_mass - source_mass
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("Source rows", len(items))
+    metric_cols[1].metric("Planner rows", len(available_rows))
+    metric_cols[2].metric(
+        "Planner mass",
+        f"{planner_mass:.3f} t",
+        None if mass_rounding_tons is None else f"{mass_delta:+.3f} t",
+    )
+    metric_cols[3].metric("Unique widths", len(unique_widths))
+
+    if mass_rounding_tons is None:
+        st.dataframe(
+            _stock_items_dataframe(items),
+            use_container_width=True,
+            hide_index=True,
+        )
+        return
+
+    st.caption(
+        f"Planner rows use stock mass rounded to the nearest {mass_rounding_tons:.2f} t "
+        "and merged by width plus rounded mass."
+    )
+    st.dataframe(
+        pd.DataFrame(available_rows),
+        use_container_width=True,
+        hide_index=True,
+    )
+    with st.expander("Raw stock rows", expanded=False):
+        st.dataframe(
+            _stock_items_dataframe(items),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def _stock_items_dataframe(items: list[StockItem]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "nomenclature": item.nomenclature,
+                "characteristic": item.characteristic,
+                "series": item.series,
+                "width": item.width,
+                "mass_tons": item.mass_tons,
+                "thickness": item.thickness,
+            }
+            for item in items
+        ]
+    )
+
+
+def _clear_plan_state() -> None:
+    st.session_state.current_plan = None
+    st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_elapsed_seconds = None
+    st.session_state.intermediate_plan = None
+    st.session_state.intermediate_plan_inputs = None
+    st.session_state.intermediate_plan_elapsed_seconds = None
+    st.session_state.plan_history = []
+    st.session_state.plan_history_inputs = None
+    st.session_state.solver_error = None
 
 
 def _uploaded_file_signature(uploaded_file: object) -> tuple[str, int, str]:
@@ -1146,6 +1388,9 @@ def _load_input_file(uploaded_file: object) -> tuple[pd.DataFrame, pd.DataFrame]
         if demand_sheet is not None and available_sheet is not None:
             return _normalize_demand_frame(demand_sheet), _normalize_available_frame(available_sheet)
 
+        if demand_sheet is not None:
+            return _normalize_demand_frame(demand_sheet), _empty_available_frame()
+
         if len(sheets) == 1:
             return _split_combined_input(next(iter(sheets.values())))
 
@@ -1160,7 +1405,7 @@ def _split_combined_input(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     normalized = _normalize_columns(df)
     type_column = _find_first_column(normalized, ["type", "kind", "category", "row_type"])
     if type_column is None:
-        raise ValueError("Combined input files need a type column with demand and roll rows.")
+        return _normalize_demand_frame(normalized), _empty_available_frame()
 
     row_types = normalized[type_column].astype(str).str.strip().str.lower()
     demand_df = normalized[row_types.isin({"demand", "cut", "required", "requirement"})]
@@ -1169,9 +1414,13 @@ def _split_combined_input(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     if demand_df.empty:
         raise ValueError("Uploaded file does not contain any demand rows.")
     if available_df.empty:
-        raise ValueError("Uploaded file does not contain any available roll rows.")
+        return _normalize_demand_frame(demand_df), _empty_available_frame()
 
     return _normalize_demand_frame(demand_df), _normalize_available_frame(available_df)
+
+
+def _empty_available_frame() -> pd.DataFrame:
+    return pd.DataFrame(columns=["width", "mass_tons", "quantity"])
 
 
 def _normalize_demand_frame(df: pd.DataFrame) -> pd.DataFrame:
