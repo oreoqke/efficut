@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 from collections import defaultdict
 from dataclasses import dataclass
@@ -33,6 +34,9 @@ STOCK_DB_THICKNESSES = (
     "3.00",
     "4.00",
 )
+THICKNESS_FROM_CHARACTERISTIC_RE = re.compile(
+    r"^\s*(\d+(?:[.,]\d+)?)\s*[xхXХ*]"
+)
 
 
 class StockDatabaseError(RuntimeError):
@@ -47,6 +51,15 @@ class StockItem:
     mass_tons: float
     width: float
     thickness: str
+    steel_grade: str = ""
+    flatness: str = ""
+    thickness_tolerance: str = ""
+    width_tolerance: str = ""
+    surface_finish: str = ""
+    oiling_type: str = ""
+    weldability: str = ""
+    standard: str = ""
+    manufacturer: str = ""
 
 
 def fetch_stock_items(
@@ -203,18 +216,40 @@ def _parse_stock_payload(payload: Any) -> list[StockItem]:
     for index, row in enumerate(payload, start=1):
         if not isinstance(row, dict):
             raise StockDatabaseError(f"Stock row {index} is not an object.")
+        characteristic = str(row.get("Характеристика") or "")
+        thickness = str(row.get("Толщина") or "").strip()
         items.append(
             StockItem(
                 nomenclature=str(row.get("Номенклатура") or ""),
-                characteristic=str(row.get("Характеристика") or ""),
+                characteristic=characteristic,
                 series=str(row.get("Серия") or ""),
                 mass_tons=_required_float(row.get("Остаток"), f"row {index} Остаток"),
                 width=_required_float(row.get("Ширина"), f"row {index} Ширина"),
-                thickness=str(row.get("Толщина") or ""),
+                thickness=thickness or _thickness_from_characteristic(characteristic),
+                steel_grade=str(row.get("МаркаСтали") or ""),
+                flatness=str(row.get("Плоскостность") or ""),
+                thickness_tolerance=str(row.get("ТочностьПрокатаПоТолщине") or ""),
+                width_tolerance=str(row.get("ТочностьПрокатаПоШирине") or ""),
+                surface_finish=str(row.get("ОтделкаПоверхности") or ""),
+                oiling_type=str(row.get("ТипПромасливания") or ""),
+                weldability=str(row.get("Свариваемость") or ""),
+                standard=str(row.get("ТУГОСТ") or ""),
+                manufacturer=str(row.get("Производитель") or ""),
             )
         )
 
     return items
+
+
+def _thickness_from_characteristic(characteristic: str) -> str:
+    match = THICKNESS_FROM_CHARACTERISTIC_RE.match(characteristic)
+    if match is None:
+        return ""
+
+    try:
+        return normalize_thickness(match.group(1))
+    except StockDatabaseError:
+        return match.group(1).replace(",", ".")
 
 
 def _required_float(value: Any, label: str) -> float:

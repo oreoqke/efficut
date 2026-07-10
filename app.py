@@ -1343,6 +1343,15 @@ def _stock_items_dataframe(items: list[StockItem]) -> pd.DataFrame:
                 "width": item.width,
                 "mass_tons": item.mass_tons,
                 "thickness": item.thickness,
+                "steel_grade": item.steel_grade,
+                "manufacturer": item.manufacturer,
+                "flatness": item.flatness,
+                "thickness_tolerance": item.thickness_tolerance,
+                "width_tolerance": item.width_tolerance,
+                "surface_finish": item.surface_finish,
+                "oiling_type": item.oiling_type,
+                "weldability": item.weldability,
+                "standard": item.standard,
             }
             for item in items
         ]
