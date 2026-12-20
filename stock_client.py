@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 STOCK_DB_HOST = "213.85.27.67"
 STOCK_DB_PORT = 8822
 STOCK_DB_BASE_PATH = "/stal_erp_work/hs/sklad/metal"
-STOCK_DB_FORMS = ("Лента", "Рулон")
+STOCK_DB_FORMS = ("Рулон", "Лента")
 STOCK_DB_FINISHES = ("хк", "оц")
 STOCK_DB_THICKNESSES = (
     "0.40",
@@ -118,7 +118,12 @@ def stock_items_to_available_rows(
 ) -> list[dict[str, object]]:
     if mass_rounding_tons is None:
         return [
-            {"width": item.width, "mass_tons": item.mass_tons, "quantity": 1}
+            {
+                "width": item.width,
+                "mass_tons": item.mass_tons,
+                "quantity": 1,
+                "series": item.series,
+            }
             for item in items
             if item.width > 0 and item.mass_tons > 0
         ]
@@ -127,15 +132,24 @@ def stock_items_to_available_rows(
         raise ValueError("Mass rounding increment must be greater than zero.")
 
     quantities: dict[tuple[float, float], int] = defaultdict(int)
+    series_by_roll: dict[tuple[float, float], set[str]] = defaultdict(set)
     for item in items:
         if item.width <= 0 or item.mass_tons <= 0:
             continue
 
         rounded_mass = _round_stock_mass(item.mass_tons, mass_rounding_tons)
-        quantities[(item.width, rounded_mass)] += 1
+        key = (item.width, rounded_mass)
+        quantities[key] += 1
+        if item.series:
+            series_by_roll[key].add(item.series)
 
     return [
-        {"width": width, "mass_tons": mass_tons, "quantity": quantity}
+        {
+            "width": width,
+            "mass_tons": mass_tons,
+            "quantity": quantity,
+            "series": ", ".join(sorted(series_by_roll.get((width, mass_tons), set()))),
+        }
         for (width, mass_tons), quantity in sorted(quantities.items(), reverse=True)
     ]
 

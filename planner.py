@@ -43,6 +43,7 @@ class AvailableRoll:
     width: float
     mass_tons: float
     quantity: int | None = None
+    series: str = ""
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class RollPlan:
     waste_width: float
     waste_mass_tons: float
     waste_percent: float
+    source_series: str = ""
 
 
 @dataclass(frozen=True)
@@ -1466,6 +1468,7 @@ def _extract_roll_plans(
         key=lambda item: (
             available_rolls[item[0][0]].width,
             available_rolls[item[0][0]].mass_tons,
+            available_rolls[item[0][0]].series,
             item[0][1],
         ),
         reverse=True,
@@ -1493,6 +1496,7 @@ def _extract_roll_plans(
                 source_width=roll.width,
                 source_mass_tons=roll.mass_tons,
                 quantity=quantity,
+                source_series=roll.series,
                 cuts=cuts,
                 waste_width=waste_width,
                 waste_mass_tons=waste_mass_tons,
@@ -1536,20 +1540,20 @@ def _merge_demand(demand: list[DemandItem]) -> list[DemandItem]:
 
 
 def _merge_available_rolls(rolls: list[AvailableRoll]) -> list[AvailableRoll]:
-    merged: dict[tuple[float, float], int | None] = {}
+    merged: dict[tuple[float, float, str], int | None] = {}
     for roll in rolls:
         if roll.quantity == 0:
             continue
 
-        key = (roll.width, roll.mass_tons)
+        key = (roll.width, roll.mass_tons, roll.series)
         if key not in merged or merged[key] is None or roll.quantity is None:
             merged[key] = roll.quantity
         else:
             merged[key] += roll.quantity
 
     return [
-        AvailableRoll(width=width, mass_tons=mass_tons, quantity=quantity)
-        for (width, mass_tons), quantity in sorted(merged.items(), reverse=True)
+        AvailableRoll(width=width, mass_tons=mass_tons, quantity=quantity, series=series)
+        for (width, mass_tons, series), quantity in sorted(merged.items(), reverse=True)
     ]
 
 
@@ -1592,7 +1596,15 @@ def _parse_available_rolls(rows: list[dict[str, Any]]) -> list[AvailableRoll]:
                 raw_quantity,
                 f"available roll row {index} quantity",
             )
-        parsed.append(AvailableRoll(width=width, mass_tons=mass_tons, quantity=quantity))
+        series = str(row.get("series") or row.get("serial") or "").strip()
+        parsed.append(
+            AvailableRoll(
+                width=width,
+                mass_tons=mass_tons,
+                quantity=quantity,
+                series=series,
+            )
+        )
     return parsed
 
 

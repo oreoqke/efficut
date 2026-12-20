@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from io import BytesIO
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import altair as alt
@@ -60,6 +60,12 @@ STOCK_PREPROCESSING_OPTIONS: dict[str, float | None] = {
 
 
 @dataclass
+class SolverJobRegistry:
+    jobs: dict[str, "SolverJob"]
+    lock: Lock
+
+
+@dataclass
 class SolverJob:
     job_id: str
     result_queue: Queue
@@ -80,11 +86,17 @@ class SolverJob:
     ]
 
 
+@st.cache_resource
+def _solver_job_registry() -> SolverJobRegistry:
+    return SolverJobRegistry(jobs={}, lock=Lock())
+
+
 def main() -> None:
     st.title("Efficut Prototype")
 
     _initialize_state()
-    _collect_solver_job()
+    viewed_solver_job = _current_view_solver_job()
+    _collect_solver_job(viewed_solver_job)
     _render_upload_controls()
     _render_stock_controls()
     _render_saved_job_link()
@@ -140,11 +152,15 @@ def main() -> None:
                     format="%d",
                     help="Leave empty for unlimited rolls. Use 0 for unavailable rolls.",
                 ),
+                "series": st.column_config.TextColumn(
+                    "Coil serial",
+                    help="Serial number of the source coil. Stock API rows fill this from Серия.",
+                ),
             },
         )
 
     demand_rows = _rows_from_dataframe(demand_df)
-    available_rows = _rows_from_dataframe(available_df)
+    available_rows = _available_rows_with_series(_rows_from_dataframe(available_df))
 
     edge_trim_width_per_side = st.number_input(
         "Edge trim width per side",
@@ -229,7 +245,7 @@ def main() -> None:
             key="feasible_time_limit_seconds",
             help="When optimal search is off, return the best feasible plan found within this time.",
         )
-    solver_job = st.session_state.get("solver_job")
+    solver_job = _current_view_solver_job()
     solver_running = _solver_job_is_running(solver_job)
 
     if st.button("Compute plan", type="primary", disabled=solver_running):
@@ -247,15 +263,15 @@ def main() -> None:
         )
         st.rerun()
 
-    solver_job = st.session_state.get("solver_job")
-    solver_running = _solver_job_is_running(solver_job)
-    if solver_running:
-        _render_running_solver(use_over_required_total_waste)
+    viewed_solver_job = _current_view_solver_job()
+    solver_running = _solver_job_is_running(viewed_solver_job)
+    if solver_running and viewed_solver_job is not None:
+        _render_running_solver(use_over_required_total_waste, viewed_solver_job.job_id)
     elif st.session_state.get("solver_error"):
         _render_solver_error(st.session_state.solver_error)
         _render_stopped_solver_history(use_over_required_total_waste)
 
-    if st.session_state.get("current_plan_inputs") == (
+    current_inputs = (
         demand_rows,
         available_rows,
         require_optimal_solution,
@@ -266,7 +282,8 @@ def main() -> None:
         use_wiggle_room,
         wiggle_room_rows,
         edge_trim_width_per_side,
-    ):
+    )
+    if _should_render_current_plan(current_inputs):
         _render_plan(
             st.session_state.current_plan,
             use_over_required_total_waste,
@@ -286,6 +303,9 @@ def _initialize_state() -> None:
         st.session_state.demand_rows = _default_demand_rows()
     if "available_rows" not in st.session_state:
         st.session_state.available_rows = _default_available_rows()
+    st.session_state.available_rows = _available_rows_with_series(
+        st.session_state.available_rows
+    )
     if "input_revision" not in st.session_state:
         st.session_state.input_revision = 0
     if "use_over_required_total_waste" not in st.session_state:
@@ -308,6 +328,19 @@ def _initialize_state() -> None:
     _load_saved_job_from_query_params()
 
 
+def _available_rows_with_series(
+    rows: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    normalized = []
+    for row in rows:
+        normalized_row = dict(row)
+        normalized_row["series"] = str(
+            normalized_row.get("series") or normalized_row.get("serial") or ""
+        )
+        normalized.append(normalized_row)
+    return normalized
+
+
 def _default_demand_rows() -> list[dict[str, object]]:
     return [
         {"width": 24.0, "mass_tons": 8.5},
@@ -318,8 +351,8 @@ def _default_demand_rows() -> list[dict[str, object]]:
 
 def _default_available_rows() -> list[dict[str, object]]:
     return [
-        {"width": 60.0, "mass_tons": 10.0, "quantity": 2},
-        {"width": 48.0, "mass_tons": 8.0, "quantity": None},
+        {"width": 60.0, "mass_tons": 10.0, "quantity": 2, "series": ""},
+        {"width": 48.0, "mass_tons": 8.0, "quantity": None, "series": ""},
     ]
 
 
@@ -327,8 +360,13 @@ def _load_saved_job_from_query_params() -> None:
     job_id = _get_query_job_id()
     if not job_id:
         return
+    active_job = _attach_running_solver_job(job_id)
     if st.session_state.get("loaded_query_job_id") == job_id:
-        return
+        if active_job is not None:
+            st.session_state.saved_job_load_notice = None
+            return
+        if st.session_state.get("current_plan_job_id") == job_id:
+            return
 
     st.session_state.loaded_query_job_id = job_id
     try:
@@ -337,18 +375,24 @@ def _load_saved_job_from_query_params() -> None:
         st.session_state.saved_job_load_error = str(exc)
         return
 
-    _apply_saved_job(payload)
+    if active_job is not None and str(payload.get("status") or "") == "running":
+        _apply_running_saved_job(payload, active_job)
+    else:
+        _apply_saved_job(payload)
+    _attach_running_solver_job(job_id)
     st.session_state.saved_job_load_error = None
     st.session_state.current_job_id = job_id
 
 
-def _apply_saved_job(payload: dict[str, object]) -> None:
+def _apply_running_saved_job(payload: dict[str, object], job: SolverJob) -> None:
     inputs = payload.get("inputs")
     if not isinstance(inputs, dict):
         raise ValueError("Saved job is missing inputs.")
 
     st.session_state.demand_rows = list(inputs.get("demand_rows") or [])
-    st.session_state.available_rows = list(inputs.get("available_rows") or [])
+    st.session_state.available_rows = _available_rows_with_series(
+        list(inputs.get("available_rows") or [])
+    )
     st.session_state.require_optimal_solution = bool(inputs.get("require_optimal", False))
     st.session_state.feasible_time_limit_seconds = float(
         inputs.get("feasible_time_limit_seconds")
@@ -365,9 +409,67 @@ def _apply_saved_job(payload: dict[str, object]) -> None:
         inputs.get("edge_trim_width_per_side") or 0.0
     )
     st.session_state.input_revision += 1
-    st.session_state.uploaded_file_signature = None
+
+    history = _history_from_payload(payload.get("history", []))
+    st.session_state.current_plan = None
+    st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_job_id = None
+    st.session_state.current_plan_elapsed_seconds = None
+    st.session_state.plan_history = history
+    st.session_state.plan_history_inputs = job.inputs
+    st.session_state.solver_error = None
+    st.session_state.saved_job_load_notice = None
+
+    if history:
+        latest_entry = history[-1]
+        st.session_state.intermediate_plan = latest_entry["plan"]
+        st.session_state.intermediate_plan_inputs = job.inputs
+        st.session_state.intermediate_plan_job_id = job.job_id
+        st.session_state.intermediate_plan_elapsed_seconds = latest_entry.get(
+            "elapsed_seconds"
+        )
+    else:
+        st.session_state.intermediate_plan = None
+        st.session_state.intermediate_plan_inputs = None
+        st.session_state.intermediate_plan_job_id = None
+        st.session_state.intermediate_plan_elapsed_seconds = None
+
+
+def _apply_saved_job(payload: dict[str, object]) -> None:
+    inputs = payload.get("inputs")
+    if not isinstance(inputs, dict):
+        raise ValueError("Saved job is missing inputs.")
+
+    st.session_state.demand_rows = list(inputs.get("demand_rows") or [])
+    st.session_state.available_rows = _available_rows_with_series(
+        list(inputs.get("available_rows") or [])
+    )
+    st.session_state.require_optimal_solution = bool(inputs.get("require_optimal", False))
+    st.session_state.feasible_time_limit_seconds = float(
+        inputs.get("feasible_time_limit_seconds")
+        or DEFAULT_FEASIBLE_TIME_LIMIT_SECONDS
+    )
+    st.session_state.adhere_to_order = bool(inputs.get("adhere_to_order", True))
+    st.session_state.use_over_required_total_waste = (
+        inputs.get("waste_objective") == OVER_REQUIRED_WASTE_OBJECTIVE
+    )
+    st.session_state.solver_backend = str(inputs.get("solver_backend") or CP_SAT_BACKEND)
+    st.session_state.use_wiggle_room = bool(inputs.get("use_wiggle_room", False))
+    st.session_state.loaded_wiggle_room_rows = list(inputs.get("wiggle_room_rows") or [])
+    st.session_state.edge_trim_width_per_side = float(
+        inputs.get("edge_trim_width_per_side") or 0.0
+    )
+    st.session_state.input_revision += 1
     inputs_tuple = _inputs_tuple_from_payload(inputs)
     history = _history_from_payload(payload.get("history", []))
+    status = str(payload.get("status") or "unknown")
+    error = payload.get("error")
+    load_notice = _saved_job_load_notice(
+        job_id=str(payload.get("job_id") or ""),
+        status=status,
+        error=error,
+        has_history=bool(history),
+    )
 
     result = payload.get("result")
     if isinstance(result, dict) and isinstance(result.get("plan"), dict):
@@ -383,39 +485,72 @@ def _apply_saved_job(payload: dict[str, object]) -> None:
             ]
         st.session_state.current_plan = plan
         st.session_state.current_plan_inputs = inputs_tuple
+        st.session_state.current_plan_job_id = str(payload.get("job_id") or "")
         st.session_state.current_plan_elapsed_seconds = result.get("elapsed_seconds")
         st.session_state.plan_history = history
         st.session_state.plan_history_inputs = inputs_tuple
         st.session_state.solver_error = None
-        st.session_state.saved_job_load_notice = None
+        st.session_state.saved_job_load_notice = load_notice
         return
 
     if history:
         latest_entry = history[-1]
         st.session_state.current_plan = latest_entry["plan"]
         st.session_state.current_plan_inputs = inputs_tuple
+        st.session_state.current_plan_job_id = str(payload.get("job_id") or "")
         st.session_state.current_plan_elapsed_seconds = latest_entry.get("elapsed_seconds")
         st.session_state.plan_history = history
         st.session_state.plan_history_inputs = inputs_tuple
         st.session_state.solver_error = None
-        st.session_state.saved_job_load_notice = None
+        st.session_state.saved_job_load_notice = load_notice
         return
 
-    error = payload.get("error")
-    status = str(payload.get("status") or "unknown")
     st.session_state.current_plan = None
     st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_job_id = None
     st.session_state.current_plan_elapsed_seconds = None
     st.session_state.plan_history = []
     st.session_state.plan_history_inputs = None
     st.session_state.solver_error = str(error) if error else None
-    st.session_state.saved_job_load_notice = (
-        "This saved job has inputs but no persisted solver versions yet. "
-        "If it was created before history persistence existed, or the server restarted "
-        "before the run completed, click Compute plan to regenerate the result."
-        if status == "running" and not error
-        else None
-    )
+    st.session_state.saved_job_load_notice = load_notice
+
+
+def _saved_job_load_notice(
+    *,
+    job_id: str,
+    status: str,
+    error: object,
+    has_history: bool,
+) -> str | None:
+    if error:
+        error_text = str(error)
+        if error_text == "Solver run was interrupted.":
+            if has_history:
+                return "This job was interrupted. Showing the latest saved solver version."
+            return "This job was interrupted before a solver version was saved."
+        if error_text == "Solver stopped without returning a result." and has_history:
+            return "Showing the latest saved solver version for this job."
+        return f"This job ended with an error: {error}"
+
+    if status == "interrupted":
+        if has_history:
+            return "This job was interrupted. Showing the latest saved solver version."
+        return "This job was interrupted before a solver version was saved."
+
+    if status == "running" and _active_solver_job(job_id) is None:
+        if has_history:
+            return (
+                "This job is marked as running, but no active solver was found in "
+                "this server process. Showing the latest saved solver version."
+            )
+        return (
+            "This saved job has inputs but no persisted solver versions yet. "
+            "If it was created before history persistence existed, or the server "
+            "restarted before the run completed, click Compute plan to regenerate "
+            "the result."
+        )
+
+    return None
 
 
 def _render_saved_job_link() -> None:
@@ -513,7 +648,9 @@ def _update_saved_job_error(
     history: list[dict[str, object]],
 ) -> None:
     payload = _read_saved_job(job_id)
-    payload["status"] = "error"
+    payload["status"] = (
+        "interrupted" if error_message == "Solver run was interrupted." else "error"
+    )
     payload["updated_at"] = _utc_timestamp()
     payload["elapsed_seconds"] = max(0.0, float(elapsed_seconds or 0.0))
     payload["error"] = error_message
@@ -635,6 +772,16 @@ def _set_query_job_id(job_id: str) -> None:
     except Exception:
         params = st.experimental_get_query_params()
         params[JOB_QUERY_PARAM] = job_id
+        st.experimental_set_query_params(**params)
+
+
+def _clear_query_job_id() -> None:
+    try:
+        if JOB_QUERY_PARAM in st.query_params:
+            del st.query_params[JOB_QUERY_PARAM]
+    except Exception:
+        params = st.experimental_get_query_params()
+        params.pop(JOB_QUERY_PARAM, None)
         st.experimental_set_query_params(**params)
 
 
@@ -772,7 +919,6 @@ def _start_solver_job(
         wiggle_room_rows=wiggle_room_rows,
         edge_trim_width_per_side=edge_trim_width_per_side,
     )
-    _set_query_job_id(job_id)
     result_queue = Queue()
     stop_event = Event()
     thread = Thread(
@@ -793,7 +939,7 @@ def _start_solver_job(
         ),
         daemon=True,
     )
-    st.session_state.solver_job = SolverJob(
+    solver_job = SolverJob(
         job_id=job_id,
         result_queue=result_queue,
         stop_event=stop_event,
@@ -812,17 +958,23 @@ def _start_solver_job(
             edge_trim_width_per_side,
         ),
     )
+    st.session_state.solver_job = solver_job
     st.session_state.current_plan = None
     st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_job_id = None
     st.session_state.current_plan_elapsed_seconds = None
     st.session_state.intermediate_plan = None
     st.session_state.intermediate_plan_inputs = None
+    st.session_state.intermediate_plan_job_id = None
     st.session_state.intermediate_plan_elapsed_seconds = None
     st.session_state.plan_history = []
-    st.session_state.plan_history_inputs = st.session_state.solver_job.inputs
+    st.session_state.plan_history_inputs = solver_job.inputs
     st.session_state.solver_error = None
     st.session_state.current_job_id = job_id
+    st.session_state.completed_solver_rerun_job_id = None
+    _register_solver_job(solver_job)
     thread.start()
+    _set_query_job_id(job_id)
 
 
 def _run_solver_job(
@@ -864,11 +1016,13 @@ def _run_solver_job(
     result_queue.put(("success", plan))
 
 
-def _collect_solver_job() -> None:
-    job = st.session_state.get("solver_job")
+def _collect_solver_job(job: SolverJob | None = None) -> None:
+    if job is None:
+        job = st.session_state.get("solver_job")
     if job is None:
         return
 
+    st.session_state.solver_job = job
     final_status = None
     final_payload = None
     while True:
@@ -880,6 +1034,7 @@ def _collect_solver_job() -> None:
         if status == "progress":
             st.session_state.intermediate_plan = payload
             st.session_state.intermediate_plan_inputs = job.inputs
+            st.session_state.intermediate_plan_job_id = job.job_id
             st.session_state.intermediate_plan_elapsed_seconds = time.monotonic() - job.started_at
             _record_plan_history(
                 job=job,
@@ -895,14 +1050,21 @@ def _collect_solver_job() -> None:
     if final_status is None:
         if job.thread.is_alive():
             return
+        if _load_saved_job_result_after_stale_thread(job):
+            return
         final_status = "error"
         final_payload = RuntimeError("Solver stopped without returning a result.")
 
-    st.session_state.solver_job = None
+    _remove_registered_solver_job(job.job_id)
+    current_job = st.session_state.get("solver_job")
+    if isinstance(current_job, SolverJob) and current_job.job_id == job.job_id:
+        st.session_state.solver_job = None
+    st.session_state.current_job_id = job.job_id
     st.session_state.current_plan_elapsed_seconds = time.monotonic() - job.started_at
     if final_status == "success":
         st.session_state.current_plan = final_payload
         st.session_state.current_plan_inputs = job.inputs
+        st.session_state.current_plan_job_id = job.job_id
         _record_plan_history(
             job=job,
             plan=final_payload,
@@ -911,6 +1073,7 @@ def _collect_solver_job() -> None:
         )
         st.session_state.intermediate_plan = None
         st.session_state.intermediate_plan_inputs = None
+        st.session_state.intermediate_plan_job_id = None
         st.session_state.intermediate_plan_elapsed_seconds = None
         st.session_state.solver_error = None
         _update_saved_job_success(
@@ -927,6 +1090,125 @@ def _collect_solver_job() -> None:
             st.session_state.current_plan_elapsed_seconds,
             st.session_state.get("plan_history", []),
         )
+
+
+def _load_saved_job_result_after_stale_thread(job: SolverJob) -> bool:
+    try:
+        payload = _read_saved_job(job.job_id)
+    except ValueError:
+        return False
+
+    history = _history_from_payload(payload.get("history", []))
+    result = payload.get("result")
+    if not history and not (isinstance(result, dict) and isinstance(result.get("plan"), dict)):
+        return False
+
+    _remove_registered_solver_job(job.job_id)
+    current_job = st.session_state.get("solver_job")
+    if isinstance(current_job, SolverJob) and current_job.job_id == job.job_id:
+        st.session_state.solver_job = None
+    _apply_saved_job(payload)
+    st.session_state.current_job_id = job.job_id
+    return True
+
+
+def _current_view_solver_job() -> SolverJob | None:
+    query_job_id = _get_query_job_id()
+    if query_job_id:
+        attached_job = _attach_running_solver_job(query_job_id)
+        if attached_job is not None:
+            return attached_job
+
+    session_job = st.session_state.get("solver_job")
+    if isinstance(session_job, SolverJob):
+        if query_job_id is None or session_job.job_id == query_job_id:
+            return session_job
+
+    current_job_id = st.session_state.get("current_job_id")
+    if current_job_id:
+        return _attach_running_solver_job(str(current_job_id))
+    return None
+
+
+def _register_solver_job(job: SolverJob) -> None:
+    registry = _solver_job_registry()
+    with registry.lock:
+        registry.jobs[job.job_id] = job
+
+
+def _attach_running_solver_job(job_id: str | None) -> SolverJob | None:
+    job = _active_solver_job(job_id)
+    if job is None:
+        return None
+
+    st.session_state.solver_job = job
+    st.session_state.current_job_id = job.job_id
+    return job
+
+
+def _active_solver_job(job_id: str | None) -> SolverJob | None:
+    if not job_id:
+        return None
+
+    registered_job = _registered_solver_job(job_id)
+    if registered_job is not None:
+        return registered_job
+
+    session_job = st.session_state.get("solver_job")
+    if isinstance(session_job, SolverJob) and session_job.job_id == job_id:
+        if session_job.thread.is_alive() or not session_job.result_queue.empty():
+            return session_job
+        st.session_state.solver_job = None
+
+    return None
+
+
+def _registered_solver_job(job_id: str | None) -> SolverJob | None:
+    if not job_id:
+        return None
+
+    registry = _solver_job_registry()
+    with registry.lock:
+        job = registry.jobs.get(job_id)
+        if job is None:
+            return None
+        if job.thread.is_alive() or not job.result_queue.empty():
+            return job
+        registry.jobs.pop(job_id, None)
+    return None
+
+
+def _remove_registered_solver_job(job_id: str) -> None:
+    registry = _solver_job_registry()
+    with registry.lock:
+        registry.jobs.pop(job_id, None)
+
+
+def _should_render_current_plan(
+    current_inputs: tuple[
+        list[dict[str, object]],
+        list[dict[str, object]],
+        bool,
+        float | None,
+        bool,
+        str,
+        str,
+        bool,
+        list[dict[str, object]],
+        float,
+    ],
+) -> bool:
+    if st.session_state.get("current_plan") is None:
+        return False
+    if _solver_job_is_running(_current_view_solver_job()):
+        return False
+
+    current_plan_job_id = st.session_state.get("current_plan_job_id")
+    viewed_job_id = _get_query_job_id() or st.session_state.get("current_job_id")
+    if current_plan_job_id and viewed_job_id and current_plan_job_id == viewed_job_id:
+        return True
+
+    return st.session_state.get("current_plan_inputs") == current_inputs
 
 
 def _solver_job_is_running(job: SolverJob | None) -> bool:
@@ -953,7 +1235,7 @@ def _render_stopped_solver_history(use_over_required_total_waste: bool) -> None:
 
     st.info(
         "Showing the latest solver version from the stopped run. "
-        "This history is cleared when the next run starts."
+        "This version is also available from the saved job link."
     )
     _render_plan(
         latest_plan,
@@ -964,11 +1246,22 @@ def _render_stopped_solver_history(use_over_required_total_waste: bool) -> None:
     _render_improvement_trajectory(st.session_state.get("plan_history_inputs"))
 
 
-def _render_running_solver_body(use_over_required_total_waste: bool) -> None:
-    _collect_solver_job()
-    job = st.session_state.get("solver_job")
+def _render_running_solver_body(
+    use_over_required_total_waste: bool,
+    job_id: str | None = None,
+) -> None:
+    job = _attach_running_solver_job(job_id) if job_id else _current_view_solver_job()
+    _collect_solver_job(job)
+    job = _attach_running_solver_job(job_id) if job_id else _current_view_solver_job()
     if not _solver_job_is_running(job):
-        st.rerun()
+        completed_job_id = job_id or st.session_state.get("current_plan_job_id")
+        if (
+            _should_render_completed_job_in_fragment(job_id)
+            and completed_job_id
+            and st.session_state.get("completed_solver_rerun_job_id") != completed_job_id
+        ):
+            st.session_state.completed_solver_rerun_job_id = completed_job_id
+            st.rerun()
         return
 
     elapsed_seconds = time.monotonic() - job.started_at
@@ -976,11 +1269,14 @@ def _render_running_solver_body(use_over_required_total_waste: bool) -> None:
     timer_col.metric("Solver running", _format_duration(elapsed_seconds))
     if job.stop_event.is_set():
         button_col.warning("Interrupt requested. Waiting for solver to stop.")
-    elif button_col.button("Interrupt run"):
+    elif button_col.button("Interrupt run", key=f"interrupt_run_{job.job_id}"):
         job.stop_event.set()
         st.rerun()
 
-    if st.session_state.get("intermediate_plan_inputs") == job.inputs:
+    if (
+        st.session_state.get("intermediate_plan_inputs") == job.inputs
+        and st.session_state.get("intermediate_plan_job_id") == job.job_id
+    ):
         _render_plan(
             st.session_state.intermediate_plan,
             use_over_required_total_waste,
@@ -988,6 +1284,14 @@ def _render_running_solver_body(use_over_required_total_waste: bool) -> None:
             title="Intermediate plan",
         )
         _render_improvement_trajectory(job.inputs)
+
+
+def _should_render_completed_job_in_fragment(job_id: str | None) -> bool:
+    if st.session_state.get("current_plan") is None:
+        return False
+    if job_id is None:
+        return True
+    return st.session_state.get("current_plan_job_id") == job_id
 
 
 if hasattr(st, "fragment"):
@@ -1121,11 +1425,15 @@ def _render_upload_controls() -> None:
         st.session_state.uploaded_file_signature = signature
         st.session_state.upload_error = None
         st.session_state.demand_rows = _rows_from_dataframe(demand_df)
-        available_rows = _rows_from_dataframe(available_df)
-        if available_rows:
-            st.session_state.available_rows = available_rows
+        uploaded_available_rows = _available_rows_with_series(
+            _rows_from_dataframe(available_df)
+        )
+        if uploaded_available_rows:
+            st.session_state.available_rows = uploaded_available_rows
         st.session_state.input_revision += 1
+        _clear_loaded_job_state()
         _clear_plan_state()
+        _clear_query_job_id()
         st.rerun()
 
 
@@ -1358,12 +1666,23 @@ def _stock_items_dataframe(items: list[StockItem]) -> pd.DataFrame:
     )
 
 
+def _clear_loaded_job_state() -> None:
+    st.session_state.loaded_query_job_id = None
+    st.session_state.current_job_id = None
+    st.session_state.saved_job_load_error = None
+    st.session_state.saved_job_load_notice = None
+    st.session_state.solver_error = None
+    st.session_state.completed_solver_rerun_job_id = None
+
+
 def _clear_plan_state() -> None:
     st.session_state.current_plan = None
     st.session_state.current_plan_inputs = None
+    st.session_state.current_plan_job_id = None
     st.session_state.current_plan_elapsed_seconds = None
     st.session_state.intermediate_plan = None
     st.session_state.intermediate_plan_inputs = None
+    st.session_state.intermediate_plan_job_id = None
     st.session_state.intermediate_plan_elapsed_seconds = None
     st.session_state.plan_history = []
     st.session_state.plan_history_inputs = None
@@ -1429,7 +1748,7 @@ def _split_combined_input(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
 
 
 def _empty_available_frame() -> pd.DataFrame:
-    return pd.DataFrame(columns=["width", "mass_tons", "quantity"])
+    return pd.DataFrame(columns=["width", "mass_tons", "quantity", "series"])
 
 
 def _normalize_demand_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -1455,11 +1774,16 @@ def _normalize_available_frame(df: pd.DataFrame) -> pd.DataFrame:
         normalized,
         ["quantity", "qty", "count", "available", "limit"],
     )
+    series_column = _find_first_column(
+        normalized,
+        ["series", "serial", "coil_serial", "coil_series", "coil_number", "coil_no", "серия"],
+    )
 
     result = normalized[[width_column, mass_column]].rename(
         columns={width_column: "width", mass_column: "mass_tons"}
     )
     result["quantity"] = None if quantity_column is None else normalized[quantity_column]
+    result["series"] = "" if series_column is None else normalized[series_column]
     return result
 
 
@@ -1499,6 +1823,7 @@ def _render_plan(
     solver_elapsed_seconds: float | None = None,
     title: str = "Computed plan",
 ) -> None:
+    widget_key = _plan_widget_key(title, plan)
     use_over_required_total_waste = plan.waste_objective in {
         OVER_REQUIRED_WASTE_OBJECTIVE,
         WIGGLE_ROOM_LOSS_OBJECTIVE,
@@ -1595,13 +1920,15 @@ def _render_plan(
         data=_build_plan_workbook(plan),
         file_name="cutting_plan.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"download_plan_{widget_key}",
     )
 
     for index, roll in enumerate(plan.rolls, start=1):
         pattern_source_mass = roll.source_mass_tons * roll.quantity
         pattern_waste_mass = roll.waste_mass_tons * roll.quantity
+        source_series = f", coil serial(s): {roll.source_series}" if roll.source_series else ""
         st.markdown(
-            f"**Pattern {index}: {roll.quantity} source roll(s), "
+            f"**Pattern {index}: {roll.quantity} source roll(s){source_series}, "
             f"{roll.source_width:g} width / {roll.source_mass_tons:g} t each, "
             f"pattern waste {pattern_waste_mass:.2f} t of {pattern_source_mass:.2f} t "
             f"({roll.waste_percent:.3f}%)**"
@@ -1629,6 +1956,7 @@ def _render_plan(
                         "width": item.width,
                         "mass_tons": item.mass_tons,
                         "quantity": "unlimited" if item.quantity is None else str(item.quantity),
+                        "series": item.series,
                     }
                     for item in plan.available_rolls
                 ]
@@ -1643,6 +1971,30 @@ def _render_plan(
                 use_container_width=True,
                 hide_index=True,
             )
+
+
+def _plan_widget_key(title: str, plan: CuttingPlan) -> str:
+    signature = json.dumps(
+        {
+            "title": title,
+            "job_id": st.session_state.get("current_job_id") or _get_query_job_id(),
+            "status": plan.solver_status,
+            "objective": plan.objective_value,
+            "rolls": [
+                {
+                    "width": roll.source_width,
+                    "mass": roll.source_mass_tons,
+                    "quantity": roll.quantity,
+                    "series": roll.source_series,
+                    "cuts": [(cut.width, cut.mass_tons) for cut in roll.cuts],
+                }
+                for roll in plan.rolls
+            ],
+        },
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:12]
+    return f"{_normalize_column_name(title)}_{digest}"
 
 
 def _record_plan_history(
@@ -1724,10 +2076,11 @@ def _render_improvement_trajectory(
         tooltip=tooltip,
     )
 
+    trajectory_key = _trajectory_widget_key(inputs, history)
     st.altair_chart(
         chart,
         use_container_width=True,
-        key="improvement_trajectory",
+        key=f"improvement_trajectory_{trajectory_key}",
     )
 
     st.write("Trajectory versions")
@@ -1742,8 +2095,42 @@ def _render_improvement_trajectory(
         data=_build_plan_history_archive(history),
         file_name="cutting_plan_history.zip",
         mime="application/zip",
-        key="download_all_plan_versions",
+        key=f"download_all_plan_versions_{trajectory_key}",
     )
+
+
+def _trajectory_widget_key(
+    inputs: tuple[
+        list[dict[str, object]],
+        list[dict[str, object]],
+        bool,
+        float | None,
+        bool,
+        str,
+        str,
+        bool,
+        list[dict[str, object]],
+        float,
+    ] | None,
+    history: list[dict[str, object]],
+) -> str:
+    signature = json.dumps(
+        {
+            "job_id": st.session_state.get("current_job_id") or _get_query_job_id(),
+            "inputs": inputs,
+            "versions": [
+                {
+                    "version": entry.get("version"),
+                    "label": entry.get("label"),
+                    "elapsed": entry.get("elapsed_seconds"),
+                }
+                for entry in history
+            ],
+        },
+        default=str,
+        sort_keys=True,
+    )
+    return hashlib.sha256(signature.encode("utf-8")).hexdigest()[:12]
 
 
 def _build_trajectory_rows(history: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -1891,6 +2278,7 @@ def _build_plan_workbook(plan: CuttingPlan) -> bytes:
                     "width": item.width,
                     "mass_tons": item.mass_tons,
                     "quantity": "unlimited" if item.quantity is None else item.quantity,
+                    "series": item.series,
                 }
                 for item in plan.available_rolls
             ]
@@ -1963,6 +2351,7 @@ def _build_pattern_summary(plan: CuttingPlan) -> pd.DataFrame:
             {
                 "pattern": pattern_index,
                 "source_rolls": roll.quantity,
+                "source_series": roll.source_series,
                 "source_width": roll.source_width,
                 "source_mass_tons_each": roll.source_mass_tons,
                 "cut_count_each": len(roll.cuts),
@@ -1989,6 +2378,7 @@ def _build_cut_detail(plan: CuttingPlan) -> pd.DataFrame:
                 {
                     "pattern": pattern_index,
                     "source_rolls": roll.quantity,
+                    "source_series": roll.source_series,
                     "cut_width": width,
                     "cut_count_each": count,
                     "cut_count_total": count * roll.quantity,
